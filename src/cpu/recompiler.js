@@ -24,6 +24,7 @@ import {
   uncheckedCop1LoadEffects,
   uncheckedCop1StoreEffects,
 } from './instruction_classifier.js';
+import { analyzeIdempotentSelfLoop, classifyCounterDelaySlot } from './idle_loop.js';
 
 export { instructionBailsOut, isTrivialInstruction };
 
@@ -410,9 +411,27 @@ export function compileTraceSteps(fragment, ctx = new FragmentContext(), { selfL
   }
   ctx.flushDelayedPCUpdate();
 
-  const bodyCode = selfLoop
-    ? `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`
-    : `let rspHalted = rsp.halted;\n${fragment.bodyCode}${ctx.genReturnOps(totalOps)}\n`;
+  let bodyCode;
+  if (selfLoop) {
+    const idlePlan = kSpeedHackEnabled ? analyzeIdempotentSelfLoop(fragment.traceSteps) : null;
+    if (idlePlan) {
+      let skipCall;
+      if (idlePlan.kind === 'counter') {
+        const { reg, delta, kind } = idlePlan.counter;
+        skipCall = `!c.skipCounterLoop(opsExecuted, ${totalOps}, ${reg}, ${delta}, ${kind === 'daddiu'})`;
+      } else {
+        const addrChecks = idlePlan.dynamicLoadChecks
+          .map(({ baseReg, offset }) => `c.isIdlePollSafeAddress((c.gprU32[${baseReg * 2}] + ${offset}) >>> 0)`)
+          .join(' && ');
+        skipCall = `${addrChecks ? `${addrChecks} && ` : ''}!c.skipIdempotentLoop(opsExecuted, ${totalOps})`;
+      }
+      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet skippedIdle = false;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\nif (!skippedIdle && rspHalted && opsExecuted >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  if (${skipCall}) { return opsExecuted; }\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
+    } else {
+      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
+    }
+  } else {
+    bodyCode = `let rspHalted = rsp.halted;\n${fragment.bodyCode}${ctx.genReturnOps(totalOps)}\n`;
+  }
   ctx.opsCounterVar = null;
   return bodyCode;
 }
@@ -1365,17 +1384,24 @@ function generateDCTC2(ctx) {
   return generateGenericOpBoilerplate(impl, ctx); // Generic as may raise Cop Unusable exception.
 }
 
-function generateSpeedHack(ctx) {
+function generateSpeedHack(ctx, unconditional = false) {
   // Retain cycle synchronization and the fragment boundary even when the
   // shortcut is omitted: active RSP instructions can schedule new events.
   ctx.bailOut = true;
   // A rotated self-loop can already contain its branch's delay slot. If that
-  // recorded instruction is non-NOP, speedHack would always reject it. Omitting
-  // the call avoids repeatedly reading guest memory to rediscover that fact.
-  // Use only traced instructions: they participate in I-cache invalidation and
-  // revalidation. An unobserved delay slot still needs the runtime check.
+  // recorded instruction is non-skippable, speedHack would always reject it.
+  // Omitting the call avoids repeatedly reading guest memory to rediscover
+  // that fact. Use only traced instructions: they participate in I-cache
+  // invalidation and revalidation. An unobserved delay slot still needs the
+  // runtime check.
   const index = ctx.fragment.instructionPCs.lastIndexOf((ctx.pc + 4) >>> 0);
-  return index >= 0 && ctx.fragment.instructionWords[index] !== 0 ? '' : 'c.speedHack();\n';
+  if (index >= 0) {
+    const delayInfo = classifyCounterDelaySlot(ctx.fragment.instructionWords[index]);
+    if (!delayInfo || (delayInfo.kind !== 'nop' && !unconditional)) {
+      return '';
+    }
+  }
+  return unconditional ? 'c.speedHack(true);\n' : 'c.speedHack();\n';
 }
 
 // Jump
@@ -1384,7 +1410,7 @@ function generateJ(ctx) {
   const addr = jumpAddress(ctx.pc, ctx.instruction);
   let impl = '';
   if (kSpeedHackEnabled && addr === ctx.pc) {
-    impl += generateSpeedHack(ctx);
+    impl += generateSpeedHack(ctx, true);
   }
   impl += 'c.delayPC = ' + toString32(addr) + ';';
   return generateBranchOpBoilerplate(impl, ctx, false);
@@ -1435,13 +1461,13 @@ function generateBEQ(ctx) {
 
   if (s === t) {
     if (kSpeedHackEnabled && off === -1) {
-      impl += generateSpeedHack(ctx);
+      impl += generateSpeedHack(ctx, true);
     }
     impl += `c.delayPC = ${toString32(addr)};\n`;
   } else {
     impl += `if (${genEquality(ctx, s, t, true)}) {\n`;
     if (kSpeedHackEnabled && off === -1) {
-      impl += generateSpeedHack(ctx);
+      impl += generateSpeedHack(ctx, false);
     }
     impl += `  c.delayPC = ${toString32(addr)};\n`;
     impl += '} else {\n';
