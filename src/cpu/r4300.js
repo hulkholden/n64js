@@ -1029,11 +1029,16 @@ export class CPU0 {
           // Signed copy of the program counter so we can do fast memory lookups.
           const signedPC = this.pc | 0;
 
-          // NB: set nextPC before the call to readMemoryS32. If this throws an exception, we need nextPC to be set up correctly.
+          // NB: set nextPC before fetching the instruction so fault handlers observe the expected state.
           this.nextPC = this.delayPC ?? (this.pc >= 0xfffffffc ? (this.pc + 4) >>> 0 : this.pc + 4);
 
-          // The load may raise an EmulatedException either via alignment or TLB exceptions.
-          let instruction = memaccess.loadU32fast(signedPC);
+          // Fetch without throwing EmulatedException on alignment or TLB faults
+          // so interpreter instruction-fetch misses avoid JS stack unwinding.
+          let instruction = this.fetchInstruction(signedPC);
+          if (instruction < 0) {
+            fragment = this.handleInstructionFetchFault();
+            continue;
+          }
 
           // Consume all startup hacks through one check, before instructions
           // enter compiled fragments. Delays are charged after execution so
@@ -1105,6 +1110,11 @@ export class CPU0 {
     this.branchTarget = null;
     this.incrementCount(1);
     this.eventQueue.incrementCount(1);
+  }
+
+  handleInstructionFetchFault() {
+    this.handleEmulatedException();
+    return this.stuffToDo ? null : this.hardware.fragmentCache.lookupFragment(this.pc);
   }
 
   speedHack() {
@@ -1557,6 +1567,53 @@ export class CPU0 {
       return null;
     }
     return ram.getUint32(physical);
+  }
+
+  // Non-throwing interpreter instruction fetch. Returns the unsigned 32-bit
+  // instruction word (>= 0), or -1 after raising AdEL or TLBL (UT_VEC/E_VEC).
+  fetchInstruction(signedPC) {
+    const phys = signedPC ^ kKseg0SignBit;
+    if ((phys & kKseg0AlignedWordMask) === 0) {
+      return this.ramDV.getUint32(phys, false);
+    }
+    return this.fetchInstructionSlow(signedPC >>> 0);
+  }
+
+  fetchInstructionSlow(address) {
+    if ((address & 3) === 0 && (address & 0xc0000000) !== (0x80000000 | 0)) {
+      const page = address >>> 12;
+      const slot = tlbCacheSlot(page);
+      const tag = this.tlbCacheTag(page);
+      if (this.tlbReadTags[slot] === tag) {
+        return this.ramDV.getUint32((this.tlbPhysPages[slot] | (address & 0xfff)) & 0x007fffff, false);
+      }
+      return this.fetchInstructionTLBMiss(address);
+    }
+    return this.fetchInstructionUnmappedOrUnaligned(address);
+  }
+
+  fetchInstructionTLBMiss(address) {
+    const tlb = this.tlbFindEntry(address);
+    if (!tlb) {
+      this.raiseTLBException(UT_VEC, cpu0reg.causeExcCodeTLBL, address);
+      return -1;
+    }
+    const odd = address & tlb.checkbit;
+    const entryLo = odd ? tlb.pfno : tlb.pfne;
+    if ((entryLo & TLBLO_V) === 0) {
+      this.raiseTLBException(E_VEC, cpu0reg.causeExcCodeTLBL, address);
+      return -1;
+    }
+    const phys = (odd ? tlb.physOdd : tlb.physEven) | (address & tlb.offsetMask);
+    return this.ramDV.getUint32(phys & 0x007fffff, false);
+  }
+
+  fetchInstructionUnmappedOrUnaligned(address) {
+    if (address & 3) {
+      this.raiseAdELException(address);
+      return -1;
+    }
+    return this.hardware.memMap.getMemoryHandler(address).readU32(address) >>> 0;
   }
 
   // Intentionally inline the tlbReadTags fast-path check here rather than
