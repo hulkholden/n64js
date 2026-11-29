@@ -420,9 +420,14 @@ export function compileTraceSteps(fragment, ctx = new FragmentContext(), { selfL
         const { reg, delta, kind } = idlePlan.counter;
         skipCall = `!c.skipCounterLoop(opsExecuted, ${totalOps}, ${reg}, ${delta}, ${kind === 'daddiu'})`;
       } else {
-        const addrChecks = idlePlan.dynamicLoadChecks
-          .map(({ baseReg, offset }) => `c.isIdlePollSafeAddress((c.gprU32[${baseReg * 2}] + ${offset}) >>> 0)`)
-          .join(' && ');
+        let addrChecks = '';
+        for (let i = 0; i < idlePlan.dynamicLoadChecks.length; i++) {
+          const check = idlePlan.dynamicLoadChecks[i];
+          if (i > 0) {
+            addrChecks += ' && ';
+          }
+          addrChecks += `c.isIdlePollSafeAddress((c.gprU32[${check.baseReg * 2}] + ${check.offset}) >>> 0)`;
+        }
         skipCall = `${addrChecks ? `${addrChecks} && ` : ''}!c.skipIdempotentLoop(opsExecuted, ${totalOps})`;
       }
       bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet skippedIdle = false;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\nif (!skippedIdle && rspHalted && opsExecuted >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  if (${skipCall}) { return opsExecuted; }\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
@@ -1384,6 +1389,8 @@ function generateDCTC2(ctx) {
   return generateGenericOpBoilerplate(impl, ctx); // Generic as may raise Cop Unusable exception.
 }
 
+const generateSpeedHackDelayInfo = { kind: '', reg: 0, delta: 0 };
+
 function generateSpeedHack(ctx, unconditional = false) {
   // Retain cycle synchronization and the fragment boundary even when the
   // shortcut is omitted: active RSP instructions can schedule new events.
@@ -1396,7 +1403,7 @@ function generateSpeedHack(ctx, unconditional = false) {
   // runtime check.
   const index = ctx.fragment.instructionPCs.lastIndexOf((ctx.pc + 4) >>> 0);
   if (index >= 0) {
-    const delayInfo = classifyCounterDelaySlot(ctx.fragment.instructionWords[index]);
+    const delayInfo = classifyCounterDelaySlot(ctx.fragment.instructionWords[index], generateSpeedHackDelayInfo);
     if (!delayInfo || (delayInfo.kind !== 'nop' && !unconditional)) {
       return '';
     }

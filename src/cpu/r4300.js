@@ -227,6 +227,9 @@ const kStuffToDoBreakout        = 1<<2;
 const kEventCompare = 'Compare';
 const kEventRunForCycles = 'Run For Cycles';
 
+// Reusable scratch record for classifyCounterDelaySlot in speedHack().
+const speedHackDelayInfo = { kind: '', reg: 0, delta: 0 };
+
 // TODO: figure out what masking and shifting constants this should use.
 function getAddress32VPN2(address) { return (address >>> 13); }
 function getAddress64VPN2(address) { return (address & TLBHI_VPN2MASK) >> TLBHI_VPN2SHIFT; }
@@ -1143,14 +1146,14 @@ export class CPU0 {
   }
 
   skipIdempotentLoop(opsExecuted, loopOps) {
-    return this.skipSelfLoopCycles(opsExecuted, loopOps, null);
+    return this.skipSelfLoopCycles(opsExecuted, loopOps, 0, 0, false);
   }
 
   skipCounterLoop(opsExecuted, loopOps, reg, delta, is64Bit) {
-    return this.skipSelfLoopCycles(opsExecuted, loopOps, { reg, delta, is64Bit });
+    return this.skipSelfLoopCycles(opsExecuted, loopOps, reg, delta, is64Bit);
   }
 
-  skipSelfLoopCycles(opsExecuted, loopOps, counter) {
+  skipSelfLoopCycles(opsExecuted, loopOps, counterReg, counterDelta, counterIs64Bit) {
     if (performanceProfile.enabled) {
       performanceProfile.counters.speedHackAttempts++;
     }
@@ -1174,8 +1177,8 @@ export class CPU0 {
       if (toSkip > 0) {
         this.eventQueue.cyclesToFirstEvent -= toSkip;
         this.controlCountValue += toSkip;
-        if (counter) {
-          this.advanceCounterReg(counter.reg, iters, counter.delta, counter.is64Bit);
+        if (counterReg !== 0) {
+          this.advanceCounterReg(counterReg, iters, counterDelta, counterIs64Bit);
         }
         if (performanceProfile.enabled) {
           performanceProfile.counters.speedHackActivations++;
@@ -1205,7 +1208,7 @@ export class CPU0 {
       return;
     }
     const nextInstruction = n64js.hardware().memMap.readMemoryInternal32(delayPC);
-    const delayInfo = classifyCounterDelaySlot(nextInstruction);
+    const delayInfo = classifyCounterDelaySlot(nextInstruction, speedHackDelayInfo);
     if (!delayInfo || (delayInfo.kind !== 'nop' && !unconditional)) {
       if (performanceProfile.enabled) {
         performanceProfile.counters.speedHackNonNopDelay++;
