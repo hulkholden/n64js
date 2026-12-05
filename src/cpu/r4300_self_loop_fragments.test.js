@@ -15,6 +15,7 @@ import {
   createTestEmulator,
   iop,
   jump,
+  special,
 } from './test_helpers.js';
 import { compileTraceSteps, instructionBailsOut } from './recompiler.js';
 
@@ -53,14 +54,15 @@ function captureState(cpu, h) {
 }
 
 describe('self-looping fragments and self-loop cutoff', () => {
-  for (const [name, branch] of [
-    ['J', jump(DEFAULT_PC)],
-    ['BEQ unconditional', iop(4, 0, 0, -1)],
-    ['BEQ', iop(4, 9, 10, -1)],
-    ['BNE', iop(5, 8, 9, -1)],
+  const ADDU_T0_T0_T1 = special(decode.SPECIAL_ADDU, 8, 9, 8);
+  for (const [name, branch, expectedSpeedHack] of [
+    ['J', jump(DEFAULT_PC), 'c.speedHack(true)'],
+    ['BEQ unconditional', iop(4, 0, 0, -1), 'c.speedHack(true)'],
+    ['BEQ', iop(4, 9, 10, -1), 'c.speedHack()'],
+    ['BNE', iop(5, 8, 9, -1), 'c.speedHack()'],
   ]) {
-    test(`${name} with a traced non-NOP delay slot preserves execution and deadlines without idle-skip attempts`, async () => {
-      const words = [branch, ADDIU_T0_1, JR_RA, 0];
+    test(`${name} with a traced non-skippable delay slot preserves execution and deadlines without idle-skip attempts`, async () => {
+      const words = [branch, ADDU_T0_T0_T1, JR_RA, 0];
       for (const cycles of [1, 2, 3, 11, 12, 19]) {
         const states = [];
         for (const compiled of [false, true]) {
@@ -97,7 +99,7 @@ describe('self-looping fragments and self-loop cutoff', () => {
     });
 
     test(`${name} keeps the runtime idle-skip check when its delay slot is unobserved`, () => {
-      expect(compileOp(branch).getCode()).toContain('c.speedHack()');
+      expect(compileOp(branch).getCode()).toContain(expectedSpeedHack);
     });
 
     test(`${name} keeps the runtime idle-skip check for a traced NOP delay slot`, async () => {
@@ -109,7 +111,7 @@ describe('self-looping fragments and self-loop cutoff', () => {
       // Keep the RSP active during training so no time is skipped.
       h.rsp.halted = false;
       const fragment = compileFragmentAt(cpu, entry + 4, 2);
-      expect(fragment.getCode()).toContain('c.speedHack()');
+      expect(fragment.getCode()).toContain(expectedSpeedHack);
       expect(fragment.getCode()).not.toContain('do {');
     });
   }
@@ -149,7 +151,7 @@ describe('self-looping fragments and self-loop cutoff', () => {
   });
 
   test('changing a traced delay slot to NOP invalidates the loop and restores idle skipping', async () => {
-    const { cpu, h, entry } = await createLoopFixture([jump(DEFAULT_PC), ADDIU_T0_1]);
+    const { cpu, h, entry } = await createLoopFixture([jump(DEFAULT_PC), ADDU_T0_T0_T1]);
     cpu.pc = entry + 4;
     cpu.delayPC = entry;
     const fragment = compileFragmentAt(cpu, entry + 4, 2);
