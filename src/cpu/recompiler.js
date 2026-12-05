@@ -430,7 +430,7 @@ export function compileTraceSteps(fragment, ctx = new FragmentContext(), { selfL
         }
         skipCall = `${addrChecks ? `${addrChecks} && ` : ''}!c.skipIdempotentLoop(opsExecuted, ${totalOps})`;
       }
-      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet skippedIdle = false;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\nif (!skippedIdle && rspHalted && opsExecuted >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  if (${skipCall}) { return opsExecuted; }\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
+      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet haltedOps = 0;\nlet skippedIdle = false;\ndo {\nconst startedHalted = rspHalted;\n${fragment.bodyCode}opsExecuted += ${totalOps};\nif (startedHalted) { haltedOps += ${totalOps}; }\nif (!skippedIdle && rspHalted && haltedOps >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  if (${skipCall}) { return opsExecuted; }\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
     } else {
       bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
     }

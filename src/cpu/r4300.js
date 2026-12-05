@@ -515,18 +515,18 @@ export class CPU0 {
     this.reset();
   }
 
-  conditionalBranch(cond, offset, unconditional = false) {
+  conditionalBranch(cond, offset, unconditional = false, allowSpeedHack = true) {
     const effectiveOffset = cond ? (offset * 4) : 4;
     this.branchTarget = wrapPC(this.pc + 4 + effectiveOffset);
-    if (kSpeedHackEnabled && cond && offset === -1) {
+    if (allowSpeedHack && kSpeedHackEnabled && cond && offset === -1 && this.fragmentOps < 0) {
       this.speedHack(unconditional);
     }
   }
 
-  conditionalBranchLikely(cond, offset, unconditional = false) {
+  conditionalBranchLikely(cond, offset, unconditional = false, allowSpeedHack = true) {
     if (cond) {
       this.branchTarget = wrapPC(this.pc + 4 + (offset * 4));
-      if (kSpeedHackEnabled && offset === -1) {
+      if (allowSpeedHack && kSpeedHackEnabled && offset === -1 && this.fragmentOps < 0) {
         this.speedHack(unconditional);
       }
     } else {
@@ -1164,8 +1164,10 @@ export class CPU0 {
       return true;
     }
 
+    const firedEvent = this.eventQueue.firstEvent !== null &&
+      (opsExecuted - this.fragmentCycles) >= this.eventQueue.cyclesToFirstEvent;
     this.syncFragmentCycles(opsExecuted);
-    if (this.stuffToDo) {
+    if (firedEvent || this.stuffToDo) {
       return false;
     }
 
@@ -1204,6 +1206,12 @@ export class CPU0 {
       return;
     }
     const delayPC = (this.pc + 4) >>> 0;
+    if ((delayPC & 3) !== 0) {
+      return;
+    }
+    if (((delayPC & 0xc0000000) >>> 0) !== 0x80000000 && this.tryTranslateRead(delayPC) === null) {
+      return;
+    }
     if (this.compatibilityHacks?.has(delayPC)) {
       return;
     }
@@ -2516,25 +2524,25 @@ export class CPU0 {
   execBLTZAL(rs, offset) {
     const cond = this.getRegS32Hi(rs) < 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranch(cond, offset);
+    this.conditionalBranch(cond, offset, false, false);
   }
 
   execBGEZAL(rs, offset) {
     const cond = this.getRegS32Hi(rs) >= 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranch(cond, offset);
+    this.conditionalBranch(cond, offset, false, false);
   }
 
   execBLTZALL(rs, offset) {
     const cond = this.getRegS32Hi(rs) < 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranchLikely(cond, offset);
+    this.conditionalBranchLikely(cond, offset, false, false);
   }
 
   execBGEZALL(rs, offset) {
     const cond = this.getRegS32Hi(rs) >= 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranchLikely(cond, offset);
+    this.conditionalBranchLikely(cond, offset, false, false);
   }
 
   // Cop0

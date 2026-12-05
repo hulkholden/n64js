@@ -763,3 +763,210 @@ describe('Tier 2 self-branch parity and unconditional counter-loop skipping', ()
     expect(states[1]).toEqual(states[0]);
   });
 });
+
+describe('Review regression tests', () => {
+  test('RSP halting mid-iteration does not skip before re-reading SP_STATUS_REG (systemtest RSP VRCP)', async () => {
+    // Poll SP_STATUS_REG (0xa4040010) until SP_STATUS_HALT (bit 0) is set.
+    const words = [
+      iop(decode.OP_LW, 16, 8, 0x10),  // LW t0, 0x10(s0)
+      iop(decode.OP_ANDI, 8, 8, 1),    // ANDI t0, t0, 1
+      iop(decode.OP_BEQ, 8, 0, -3),    // BEQ t0, r0, -3
+      0,                               // NOP
+      iop(decode.OP_ADDIU, 0, 9, 55),  // ADDIU t1, r0, 55
+      JR_RA,
+      0,
+    ];
+    const states = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(words);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+        cpu.setRegS32Extend(16, 0xa4040000);
+        cpu.setRegS32Extend(31, entry + 16);
+        // Clear SP_STATUS_HALT and SP_STATUS_INTR_BREAK so BREAK halts silently
+        // without setting c.stuffToDo.
+        h.spRegDevice.mem.set32(0x10, 0);
+        // 5 RSP NOPs + BREAK (step 6, during iteration 2's ANDI/BEQ after LW).
+        for (let i = 0; i < 5; i++) {
+          h.rsp.imem.set32(i * 4, 0);
+        }
+        h.rsp.imem.set32(20, 0x0000000d); // BREAK
+        h.rsp.pc = 0;
+        h.rsp.halted = false;
+      };
+      init();
+      if (compiled) {
+        const frag = compileFragmentAt(cpu, entry, 4);
+        expect(frag.getCode()).toContain('haltedOps');
+        expect(frag.getCode()).toContain('skipIdempotentLoop');
+      }
+      init();
+      setPerformanceProfiling(true);
+      // Long cycle budget (no VI interrupts): a buggy mid-iteration skip would
+      // burn ~1000 cycles instead of exiting immediately after the RSP halts.
+      cpu.run(1000);
+      expect(e.fatalError()).toBeNull();
+      expect(h.rsp.halted).toBe(true);
+      expect(cpu.getRegS32Lo(9)).toBe(55);
+      expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+      states.push({ ...captureState(cpu, h), rspPC: h.rsp.pc });
+      setPerformanceProfiling(false);
+    }
+    expect(states[1]).toEqual(states[0]);
+  });
+
+  test('non-interrupting event firing inside syncFragmentCycles exits without skipping past it', async () => {
+    const words = [
+      iop(decode.OP_LW, 16, 2, 0),
+      iop(decode.OP_BEQ, 2, 0, -2),
+      0,
+      iop(decode.OP_ADDIU, 0, 8, 99),
+      JR_RA,
+      0,
+    ];
+    const states = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(words);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+        cpu.setRegS32Extend(16, 0x80003000);
+        cpu.setRegS32Extend(31, entry + 12);
+        h.ram.set32(0x3000, 0);
+      };
+      init();
+      if (compiled) {
+        const frag = compileFragmentAt(cpu, entry, 3);
+        expect(frag.getCode()).toContain('skipIdempotentLoop');
+      }
+      init();
+      // Fires at exact cycle 3 (= skipAfterOps) without setting stuffToDo.
+      cpu.addEvent('FlagReady', 3, () => {
+        h.ram.set32(0x3000, 1);
+      });
+      setPerformanceProfiling(true);
+      cpu.run(100);
+      expect(e.fatalError()).toBeNull();
+      expect(cpu.getRegS32Lo(8)).toBe(99);
+      expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+      states.push(captureState(cpu, h));
+      setPerformanceProfiling(false);
+    }
+    expect(states[1]).toEqual(states[0]);
+  });
+
+  test('link-and-branch ops do not false-skip when rs === $ra and preserve exact event timing', async () => {
+    // Case 1: BGEZAL $ra, -1; NOP at 0x80001000 with $ra = 1.
+    // Iteration 1 takes the branch and writes $ra = 0xffffffff80001008 (< 0),
+    // so iteration 2 must fall through without skipping.
+    const selfFlipWords = [
+      iop(decode.OP_REGIMM, regs.RA, decode.REGIMM_BGEZAL, -1),
+      0,
+      iop(decode.OP_ADDIU, 0, 8, 77),
+      JR_RA,
+      0,
+    ];
+    const flipStates = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(selfFlipWords);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+        cpu.setRegS32Extend(regs.RA, 1);
+      };
+      init();
+      if (compiled) {
+        compileFragmentAt(cpu, entry, 2);
+      }
+      init();
+      cpu.addEvent('Later', 50, () => {});
+      setPerformanceProfiling(true);
+      cpu.run(6);
+      expect(e.fatalError()).toBeNull();
+      expect(cpu.getRegS32Lo(8)).toBe(77);
+      expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+      flipStates.push(captureState(cpu, h));
+      setPerformanceProfiling(false);
+    }
+    expect(flipStates[1]).toEqual(flipStates[0]);
+
+    // Case 2: BGEZAL r0, -1; NOP compiled as a self-loop skips via
+    // skipIdempotentLoop without overshooting the next event by 1 cycle.
+    const idleLinkWords = [
+      iop(decode.OP_REGIMM, 0, decode.REGIMM_BGEZAL, -1),
+      0,
+    ];
+    const linkStates = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(idleLinkWords);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+      };
+      init();
+      if (compiled) {
+        const frag = compileFragmentAt(cpu, entry, 2);
+        expect(frag.getCode()).toContain('skipIdempotentLoop');
+      }
+      init();
+      let firedAt = -1;
+      cpu.addEvent('Wakeup', 200, () => {
+        firedAt = cpu.controlCountValue;
+        cpu.breakExecution();
+      });
+      setPerformanceProfiling(true);
+      cpu.run(250);
+      expect(e.fatalError()).toBeNull();
+      expect(firedAt).toBe(200);
+      expect(cpu.controlCountValue).toBe(200);
+      if (compiled) {
+        expect(performanceProfile.counters.speedHackSkippedCycles).toBeGreaterThan(150);
+      }
+      linkStates.push(captureState(cpu, h));
+      setPerformanceProfiling(false);
+    }
+    expect(linkStates[1]).toEqual(linkStates[0]);
+  });
+
+  test('speedHack does not skip or mutate counters when delayPC is on an unmapped or invalid TLB page', async () => {
+    const cases = [
+      // Odd page 0x00401000 invalid (TLBLO_V === 0) -> TLBL E_VEC (0x80000180).
+      { entryLo1: 0x9d, branchPC: 0x00400ffc, branchPhys: 0x1ffc, delayPC: 0x00401000, vector: 0x80000180 },
+      // Next VPN2 0x00402000 unmapped -> TLBL UT_VEC (0x80000000).
+      { entryLo1: 0x9f, branchPC: 0x00401ffc, branchPhys: 0x2ffc, delayPC: 0x00402000, vector: 0x80000000 },
+    ];
+    for (const c of cases) {
+      for (const ram0Word of [0, iop(decode.OP_ADDIU, 8, 8, 1)]) {
+        const { e, cpu, h } = await createLoopFixture([]);
+        // Map even page 0x00400000 -> phys 0x1000, odd page 0x00401000 -> phys 0x2000 (valid or invalid).
+        cpu.tlbEntries[0].update(0, 0, 0x00400000n, 0x5f, c.entryLo1);
+        h.ram.set32(0x0000, ram0Word);
+        h.ram.set32(c.branchPhys, iop(decode.OP_BEQ, 0, 0, -1));
+        cpu.pc = c.branchPC;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.setRegS32Extend(8, 123);
+        cpu.addEvent('Later', 200, () => {});
+        setPerformanceProfiling(true);
+        // Execute the branch (1 cycle) and then fetch its faulting delay slot (raises TLBL).
+        cpu.run(2);
+        expect(e.fatalError()).toBeNull();
+        expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+        expect(cpu.getRegS32Lo(8)).toBe(123);
+        expect(cpu.pc >>> 0).toBe(c.vector);
+        expect(cpu.getControlU32(regs.controlBadVAddr) >>> 0).toBe(c.delayPC);
+        expect((cpu.getControlU32(regs.controlCause) >>> 2) & 0x1f).toBe(regs.causeExcCodeTLBL);
+        setPerformanceProfiling(false);
+      }
+    }
+  });
+});
