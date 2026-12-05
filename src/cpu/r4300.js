@@ -3,7 +3,7 @@
 import { assert } from '../assert.js';
 import * as cpu0reg from './cpu0reg.js';
 import { applyCompatibilityHacks, getCompatibilityHacks } from '../compatibility.js';
-import { simpleOp, regImmOp, specialOp, copOp, copFmtFuncOp, fd, fs, ft, offset, sa, rd, rt, rs, tlbop, imm, imms, base, jumpAddress } from './decode.js';
+import { OP_JAL, simpleOp, regImmOp, specialOp, copOp, copFmtFuncOp, fd, fs, ft, offset, sa, rd, rt, rs, tlbop, imm, imms, base, jumpAddress } from './decode.js';
 import { cop0ControlRegisterNames } from './disassemble.js';
 import { EmulatedException } from './emulated_exception.js';
 import { EventQueue } from '../event_queue.js';
@@ -13,6 +13,7 @@ import * as memaccess from '../memory/memaccess.js';
 import { kAccurateCountUpdating, kSpeedHackEnabled } from '../options.js';
 import { performanceProfile } from '../debug/performance_profile.js';
 import { ignoreCacheOp, instructionBailsOut } from './instruction_classifier.js';
+import { classifyCounterDelaySlot, isIdlePollSafeAddress } from './idle_loop.js';
 import { FragmentContext, compileTraceSteps } from './recompiler.js';
 import { rsp } from '../rsp/rsp.js';
 
@@ -56,10 +57,11 @@ const kMinOpsBeforeBranchStop = 3;
 // still keeping non-loop traces small enough for JS JIT helper inlining.
 const kMinOpsBeforeForwardBranchStop = 9;
 // Maximum instructions in a self-looping fragment body that will be wrapped in
-// an internal do-while loop. Allowing up to 16 ops covers multi-branch inner
-// loops (such as 9-11 instruction polling/traversal loops) while staying within
-// the JS JIT's inlining budget.
+// an internal do-while loop. Allowing up to 16 non-NOP ops (and up to 48 total
+// ops for NOP-padded loops such as IPL3's PI_STATUS poll) covers multi-branch
+// inner loops while staying within the JS JIT's inlining budget.
 const kMaxSelfLoopBodyOps = 16;
+const kMaxSelfLoopTotalOps = 48;
 
 const UT_VEC          = 0x80000000;
 const XUT_VEC         = 0x80000080;
@@ -224,6 +226,9 @@ const kStuffToDoBreakout        = 1<<2;
 
 const kEventCompare = 'Compare';
 const kEventRunForCycles = 'Run For Cycles';
+
+// Reusable scratch record for classifyCounterDelaySlot in speedHack().
+const speedHackDelayInfo = { kind: '', reg: 0, delta: 0 };
 
 // TODO: figure out what masking and shifting constants this should use.
 function getAddress32VPN2(address) { return (address >>> 13); }
@@ -510,14 +515,20 @@ export class CPU0 {
     this.reset();
   }
 
-  conditionalBranch(cond, offset) {
+  conditionalBranch(cond, offset, unconditional = false, allowSpeedHack = true) {
     const effectiveOffset = cond ? (offset * 4) : 4;
     this.branchTarget = wrapPC(this.pc + 4 + effectiveOffset);
+    if (allowSpeedHack && kSpeedHackEnabled && cond && offset === -1 && this.fragmentOps < 0) {
+      this.speedHack(unconditional);
+    }
   }
 
-  conditionalBranchLikely(cond, offset) {
+  conditionalBranchLikely(cond, offset, unconditional = false, allowSpeedHack = true) {
     if (cond) {
       this.branchTarget = wrapPC(this.pc + 4 + (offset * 4));
+      if (allowSpeedHack && kSpeedHackEnabled && offset === -1 && this.fragmentOps < 0) {
+        this.speedHack(unconditional);
+      }
     } else {
       this.nextPC = wrapPC(this.nextPC + 4);  // Skip the next instruction
     }
@@ -1117,7 +1128,71 @@ export class CPU0 {
     return this.stuffToDo ? null : this.hardware.fragmentCache.lookupFragment(this.pc);
   }
 
-  speedHack() {
+  isIdlePollSafeAddress(address) {
+    return isIdlePollSafeAddress(address);
+  }
+
+  advanceCounterReg(reg, iters, delta, is64Bit) {
+    if (iters <= 0 || reg === 0) {
+      return;
+    }
+    if (is64Bit) {
+      const nextVal = BigInt.asUintN(64, this.gprU64[reg] + BigInt(iters) * BigInt(delta));
+      this.setRegU64(reg, nextVal);
+    } else {
+      const nextLo = (this.gprS32[reg * 2] + Math.imul(iters | 0, delta | 0)) | 0;
+      this.setRegS32Extend(reg, nextLo);
+    }
+  }
+
+  skipIdempotentLoop(opsExecuted, loopOps) {
+    return this.skipSelfLoopCycles(opsExecuted, loopOps, 0, 0, false);
+  }
+
+  skipCounterLoop(opsExecuted, loopOps, reg, delta, is64Bit) {
+    return this.skipSelfLoopCycles(opsExecuted, loopOps, reg, delta, is64Bit);
+  }
+
+  skipSelfLoopCycles(opsExecuted, loopOps, counterReg, counterDelta, counterIs64Bit) {
+    if (performanceProfile.enabled) {
+      performanceProfile.counters.speedHackAttempts++;
+    }
+    if (!rsp.halted) {
+      if (performanceProfile.enabled) {
+        performanceProfile.counters.speedHackRSPActive++;
+      }
+      return true;
+    }
+
+    const firedEvent = this.eventQueue.firstEvent !== null &&
+      (opsExecuted - this.fragmentCycles) >= this.eventQueue.cyclesToFirstEvent;
+    this.syncFragmentCycles(opsExecuted);
+    if (firedEvent || this.stuffToDo) {
+      return false;
+    }
+
+    // Respect all queued events including kEventRunForCycles so cpu.run(cycles)
+    // callers and tests never overshoot their requested cycle budget.
+    if (this.eventQueue.firstEvent && this.eventQueue.cyclesToFirstEvent > loopOps) {
+      const iters = Math.floor((this.eventQueue.cyclesToFirstEvent - 1) / loopOps);
+      const toSkip = iters * loopOps;
+      if (toSkip > 0) {
+        this.eventQueue.cyclesToFirstEvent -= toSkip;
+        this.controlCountValue += toSkip;
+        if (counterReg !== 0) {
+          this.advanceCounterReg(counterReg, iters, counterDelta, counterIs64Bit);
+        }
+        if (performanceProfile.enabled) {
+          performanceProfile.counters.speedHackActivations++;
+          performanceProfile.counters.speedHackSkippedCycles += toSkip;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  speedHack(unconditional = false) {
     if (performanceProfile.enabled) {
       performanceProfile.counters.speedHackAttempts++;
     }
@@ -1127,29 +1202,63 @@ export class CPU0 {
       }
       return;
     }
-    const nextInstruction = n64js.hardware().memMap.readMemoryInternal32((this.pc + 4) >>> 0);
-    if (nextInstruction !== 0) {
+    if (this.delayPC !== null) {
+      return;
+    }
+    const delayPC = (this.pc + 4) >>> 0;
+    if ((delayPC & 3) !== 0) {
+      return;
+    }
+    if (((delayPC & 0xc0000000) >>> 0) !== 0x80000000 && this.tryTranslateRead(delayPC) === null) {
+      return;
+    }
+    if (this.compatibilityHacks?.has(delayPC)) {
+      return;
+    }
+    const nextInstruction = n64js.hardware().memMap.readMemoryInternal32(delayPC);
+    const delayInfo = classifyCounterDelaySlot(nextInstruction, speedHackDelayInfo);
+    if (!delayInfo || (delayInfo.kind !== 'nop' && !unconditional)) {
       if (performanceProfile.enabled) {
         performanceProfile.counters.speedHackNonNopDelay++;
       }
       return;
     }
 
-    // Ignore the kEventRunForCycles event.
-    const runCountdown = this.removeEvent(kEventRunForCycles);
+    if (delayInfo.kind === 'nop') {
+      // Ignore the kEventRunForCycles event.
+      const runCountdown = this.removeEvent(kEventRunForCycles);
 
-    // We should always have at least one event, but double-check this.
-    const toSkip = this.eventQueue.skipToNextEvent(1);
-    if (performanceProfile.enabled) {
-      performanceProfile.counters.speedHackActivations++;
-      performanceProfile.counters.speedHackSkippedCycles += toSkip;
+      // We should always have at least one event, but double-check this.
+      const toSkip = this.eventQueue.skipToNextEvent(1);
+      if (performanceProfile.enabled) {
+        performanceProfile.counters.speedHackActivations++;
+        performanceProfile.counters.speedHackSkippedCycles += toSkip;
+      }
+      this.controlCountValue += toSkip;
+
+      // Re-add the kEventRunForCycles event
+      if (runCountdown >= 0) {
+        this.addRunForCyclesEvent(runCountdown);
+      }
+      return;
     }
-    this.controlCountValue += toSkip;
-    // logger.log(`speedhack: skipping ${toSkip} cycles - run is ${runCountdown}`);
 
-    // Re-add the kEventRunForCycles event
-    if (runCountdown >= 0) {
-      this.addRunForCyclesEvent(runCountdown);
+    // Unconditional 2-op counter loop (branch + ADDIU/DADDIU reg, reg, delta).
+    // Respect kEventRunForCycles and advance by whole 2-cycle iterations,
+    // leaving at least 2 cycles so the current branch + delay slot execute
+    // normally and land on the exact PC, count, and counter register value.
+    if (this.eventQueue.firstEvent && this.eventQueue.cyclesToFirstEvent >= 4) {
+      const iters = Math.floor((this.eventQueue.cyclesToFirstEvent - 2) / 2);
+      const toSkip = iters * 2;
+      if (toSkip > 0) {
+        this.eventQueue.cyclesToFirstEvent -= toSkip;
+        this.controlCountValue += toSkip;
+        this.advanceCounterReg(delayInfo.reg, iters, delayInfo.delta, delayInfo.kind === 'daddiu');
+        if (performanceProfile.enabled) {
+          performanceProfile.counters.speedHackActivations++;
+          performanceProfile.counters.speedHackSkippedCycles += toSkip;
+        }
+      }
     }
   }
 
@@ -2381,7 +2490,7 @@ export class CPU0 {
 
   execJ(address) {
     if (kSpeedHackEnabled && address === this.pc) {
-      this.speedHack();
+      this.speedHack(true);
     }
     this.jump(address);
   }
@@ -2396,51 +2505,44 @@ export class CPU0 {
     this.jump(newPC);
   }
 
-  execBEQ(rt, rs, offset) {
-    const cond = this.regsEqual(rs, rt);
-    this.conditionalBranch(cond, offset);
-
-    if (kSpeedHackEnabled && cond && offset === -1) {
-      this.speedHack();
-    }
-  }
+  execBEQ(rt, rs, offset) { this.conditionalBranch(this.regsEqual(rs, rt), offset, rs === rt); }
 
   execBNE(rt, rs, offset) { this.conditionalBranch(!this.regsEqual(rs, rt), offset); }
-  execBEQL(rt, rs, offset) { this.conditionalBranchLikely(this.regsEqual(rs, rt), offset); }
+  execBEQL(rt, rs, offset) { this.conditionalBranchLikely(this.regsEqual(rs, rt), offset, rs === rt); }
   execBNEL(rt, rs, offset) { this.conditionalBranchLikely(!this.regsEqual(rs, rt), offset); }
 
-  execBGEZ(rs, offset) { this.conditionalBranch(this.getRegS32Hi(rs) >= 0, offset); }
+  execBGEZ(rs, offset) { this.conditionalBranch(this.getRegS32Hi(rs) >= 0, offset, rs === 0); }
   execBGTZ(rs, offset) { this.conditionalBranch(this.regIsPositive(rs), offset); }
-  execBLEZ(rs, offset) { this.conditionalBranch(!this.regIsPositive(rs), offset); }
+  execBLEZ(rs, offset) { this.conditionalBranch(!this.regIsPositive(rs), offset, rs === 0); }
   execBLTZ(rs, offset) { this.conditionalBranch(this.getRegS32Hi(rs) < 0, offset); }
 
-  execBGEZL(rs, offset) { this.conditionalBranchLikely(this.getRegS32Hi(rs) >= 0, offset); }
+  execBGEZL(rs, offset) { this.conditionalBranchLikely(this.getRegS32Hi(rs) >= 0, offset, rs === 0); }
   execBGTZL(rs, offset) { this.conditionalBranchLikely(this.regIsPositive(rs), offset); }
-  execBLEZL(rs, offset) { this.conditionalBranchLikely(!this.regIsPositive(rs), offset); }
+  execBLEZL(rs, offset) { this.conditionalBranchLikely(!this.regIsPositive(rs), offset, rs === 0); }
   execBLTZL(rs, offset) { this.conditionalBranchLikely(this.getRegS32Hi(rs) < 0, offset); }
 
   execBLTZAL(rs, offset) {
     const cond = this.getRegS32Hi(rs) < 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranch(cond, offset);
+    this.conditionalBranch(cond, offset, false, false);
   }
 
   execBGEZAL(rs, offset) {
     const cond = this.getRegS32Hi(rs) >= 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranch(cond, offset);
+    this.conditionalBranch(cond, offset, false, false);
   }
 
   execBLTZALL(rs, offset) {
     const cond = this.getRegS32Hi(rs) < 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranchLikely(cond, offset);
+    this.conditionalBranchLikely(cond, offset, false, false);
   }
 
   execBGEZALL(rs, offset) {
     const cond = this.getRegS32Hi(rs) >= 0;
     this.setRegS32Extend(cpu0reg.RA, this.nextPC + 4);
-    this.conditionalBranchLikely(cond, offset);
+    this.conditionalBranchLikely(cond, offset, false, false);
   }
 
   // Cop0
@@ -3173,24 +3275,56 @@ function addOpToFragment(fragment, entry_pc, instruction, c, entryDelayPC = null
 //    internal if/else diamond inside a loop) require at least
 //    kMinOpsBeforeForwardBranchStop (9) instructions so multi-branch loop
 //    bodies can reach their back-edge before stopping.
+function isReturnToInFragmentCall(fragment, targetPC) {
+  const words = fragment.instructionWords;
+  const pcs = fragment.instructionPCs;
+  for (let i = words.length - 3; i >= 0; i--) {
+    if (simpleOp(words[i]) === OP_JAL && ((pcs[i] + 8) >>> 0) === targetPC) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function shouldStopOnBranch(fragment, entryPC, c, entryDelayPC) {
   const atSelfLoopBackEdge = fragment.isAtEntryState(c.pc, c.delayPC);
   const fellThrough = c.pc === ((entryPC + 4) >>> 0) || (entryDelayPC === null && c.pc === ((entryPC + 8) >>> 0));
   if (atSelfLoopBackEdge || fellThrough) {
     return atSelfLoopBackEdge;
   }
-  const minOps = c.pc <= entryPC ? kMinOpsBeforeBranchStop : kMinOpsBeforeForwardBranchStop;
+  const treatAsForward = c.pc > entryPC ||
+    (fragment.opsCompiled < kMinOpsBeforeForwardBranchStop && isReturnToInFragmentCall(fragment, c.pc));
+  const minOps = treatAsForward ? kMinOpsBeforeForwardBranchStop : kMinOpsBeforeBranchStop;
   return fragment.opsCompiled >= minOps;
+}
+
+function withinSelfLoopBodyLimit(fragment) {
+  if (fragment.opsCompiled <= kMaxSelfLoopBodyOps) {
+    return true;
+  }
+  if (fragment.opsCompiled > kMaxSelfLoopTotalOps) {
+    return false;
+  }
+  let nonNopOps = 0;
+  for (let i = 0; i < fragment.instructionWords.length; i++) {
+    if (fragment.instructionWords[i] !== 0) {
+      nonNopOps++;
+      if (nonNopOps > kMaxSelfLoopBodyOps) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // A fragment can be wrapped in an internal do-while loop if it ends in the
 // exact same PC and delay-slot state it started in, did not bail out to the
-// interpreter, and its body is short enough (<= kMaxSelfLoopBodyOps) to stay
-// within the JS JIT's inlining budget.
+// interpreter, and its body is short enough (<= kMaxSelfLoopBodyOps non-NOP
+// ops, <= kMaxSelfLoopTotalOps total) to stay within the JS JIT's inlining
+// budget.
 function canCompileAsSelfLoop(fragment, c) {
   const loopsToEntry = fragment.isAtEntryState(c.pc, c.delayPC);
-  const withinBodyLimit = fragment.opsCompiled <= kMaxSelfLoopBodyOps;
-  return loopsToEntry && withinBodyLimit && !fragment.bailedOut;
+  return loopsToEntry && withinSelfLoopBodyLimit(fragment) && !fragment.bailedOut;
 }
 
 function compileFragment(fragment, c = cpu0) {
