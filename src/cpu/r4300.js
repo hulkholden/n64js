@@ -1132,6 +1132,100 @@ export class CPU0 {
     return isIdlePollSafeAddress(address);
   }
 
+  tryTranslateRDRAMCounter(address, is64Bit) {
+    const u = address >>> 0;
+    const size = is64Bit ? 8 : 4;
+    if ((u & 3) !== 0) {
+      return -1;
+    }
+    if (((u & 0xc0000000) >>> 0) === 0x80000000) {
+      const phys = u & 0x1fffffff;
+      return phys + size <= this.ramDV.byteLength ? phys : -1;
+    }
+    // For TLB-mapped 64-bit counters, require both 32-bit words on the same 4 KiB page.
+    if (is64Bit && (u & 0xffc) === 0xffc) {
+      return -1;
+    }
+    const page = u >>> 12;
+    const slot = tlbCacheSlot(page);
+    if (this.tlbWriteTags[slot] !== this.tlbCacheTag(page)) {
+      return -1;
+    }
+    const phys = (this.tlbPhysPages[slot] | (u & 0xfff)) >>> 0;
+    return phys + size <= this.ramDV.byteLength ? phys : -1;
+  }
+
+  isIdlePollSafeAndDisjoint(address, loadSize, counterPhys, counterSize) {
+    if (!isIdlePollSafeAddress(address)) {
+      return false;
+    }
+    const u = address >>> 0;
+    let phys;
+    if (((u & 0xc0000000) >>> 0) === 0x80000000) {
+      phys = u & 0x1fffffff;
+      if (phys >= 0x00800000) {
+        return true;
+      }
+    } else {
+      const translated = this.tryTranslateRead(u);
+      if (translated === null) {
+        return false;
+      }
+      phys = translated >>> 0;
+    }
+    return phys + loadSize <= counterPhys || phys >= counterPhys + counterSize;
+  }
+
+  skipMemCounterLoop(opsExecuted, loopOps, counterPhys, delta, is64Bit, carriedStoreReg) {
+    if (performanceProfile.enabled) {
+      performanceProfile.counters.speedHackAttempts++;
+    }
+    if (!rsp.halted) {
+      if (performanceProfile.enabled) {
+        performanceProfile.counters.speedHackRSPActive++;
+      }
+      return true;
+    }
+
+    const firedEvent = this.eventQueue.firstEvent !== null &&
+      (opsExecuted - this.fragmentCycles) >= this.eventQueue.cyclesToFirstEvent;
+    this.syncFragmentCycles(opsExecuted);
+    if (firedEvent || this.stuffToDo) {
+      return false;
+    }
+
+    // Skip `iters - 1` whole iterations so at least 1 real iteration runs
+    // afterwards to recompute every temporary GPR bit-for-bit identically.
+    if (this.eventQueue.firstEvent && this.eventQueue.cyclesToFirstEvent > loopOps * 2) {
+      const iters = Math.floor((this.eventQueue.cyclesToFirstEvent - 1) / loopOps) - 1;
+      const toSkip = iters * loopOps;
+      if (toSkip > 0) {
+        if (is64Bit) {
+          const hi = BigInt(this.ramDV.getUint32(counterPhys, false));
+          const lo = BigInt(this.ramDV.getUint32(counterPhys + 4, false));
+          const next = BigInt.asUintN(64, ((hi << 32n) | lo) + BigInt(iters) * BigInt(delta));
+          this.ramDV.setUint32(counterPhys, Number(next >> 32n), false);
+          this.ramDV.setUint32(counterPhys + 4, Number(next & 0xffffffffn), false);
+        } else {
+          const cur = this.ramDV.getUint32(counterPhys, false);
+          const next = (cur + Math.imul(iters | 0, delta | 0)) >>> 0;
+          this.ramDV.setUint32(counterPhys, next, false);
+          if (carriedStoreReg !== 0) {
+            this.advanceCounterReg(carriedStoreReg, iters, delta, false);
+          }
+        }
+        this.eventQueue.cyclesToFirstEvent -= toSkip;
+        this.controlCountValue += toSkip;
+        if (performanceProfile.enabled) {
+          performanceProfile.counters.speedHackActivations++;
+          performanceProfile.counters.speedHackSkippedCycles += toSkip;
+        }
+      }
+    }
+
+    return true;
+  }
+
   advanceCounterReg(reg, iters, delta, is64Bit) {
     if (iters <= 0 || reg === 0) {
       return;
