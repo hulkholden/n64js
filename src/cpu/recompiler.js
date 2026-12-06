@@ -400,8 +400,23 @@ export function compileTraceSteps(fragment, ctx = new FragmentContext(), { selfL
   ctx.fragment = fragment;
   ctx.newFragment(selfLoop ? 'opsExecuted' : null);
 
+  const idlePlan = (selfLoop && kSpeedHackEnabled) ? analyzeIdempotentSelfLoop(fragment.traceSteps) : null;
+  const inlineLoadChecks = idlePlan ? idlePlan.inlineLoadChecks : null;
+  let inlineCheckIdx = 0;
+
   for (let i = 0; i < totalOps; i++) {
-    if (i + 1 < totalOps &&
+    const hasInlineCheck = inlineLoadChecks !== null &&
+      inlineCheckIdx < inlineLoadChecks.length &&
+      inlineLoadChecks[inlineCheckIdx].stepIdx === i;
+    const nextHasInlineCheck = inlineLoadChecks !== null &&
+      inlineCheckIdx < inlineLoadChecks.length &&
+      inlineLoadChecks[inlineCheckIdx].stepIdx === i + 1;
+    if (hasInlineCheck) {
+      finishCodeGeneration(ctx);
+      const check = inlineLoadChecks[inlineCheckIdx++];
+      fragment.bodyCode += `if (!skippedIdle && !c.isIdlePollSafeAddress((c.gprU32[${check.baseReg * 2}] + ${check.offset}) >>> 0)) { idleAddrsSafe = false; }\n`;
+    }
+    if (!hasInlineCheck && !nextHasInlineCheck && i + 1 < totalOps &&
         tryEmitFusedBranchAndDelaySlot(fragment, fragment.traceSteps[i], fragment.traceSteps[i + 1], i, ctx)) {
       i++;
       continue;
@@ -413,24 +428,42 @@ export function compileTraceSteps(fragment, ctx = new FragmentContext(), { selfL
 
   let bodyCode;
   if (selfLoop) {
-    const idlePlan = kSpeedHackEnabled ? analyzeIdempotentSelfLoop(fragment.traceSteps) : null;
     if (idlePlan) {
-      let skipCall;
+      const hasInlineChecks = inlineLoadChecks.length > 0;
+      let skipBlock;
       if (idlePlan.kind === 'counter') {
         const { reg, delta, kind } = idlePlan.counter;
-        skipCall = `!c.skipCounterLoop(opsExecuted, ${totalOps}, ${reg}, ${delta}, ${kind === 'daddiu'})`;
+        skipBlock = `if (!c.skipCounterLoop(opsExecuted, ${totalOps}, ${reg}, ${delta}, ${kind === 'daddiu'})) { return opsExecuted; }`;
+      } else if (idlePlan.kind === 'memCounter') {
+        const mc = idlePlan.memCounter;
+        const counterAddrExpr = mc.isStatic
+          ? `${mc.staticAddr}`
+          : `((c.gprU32[${mc.baseReg * 2}] + ${mc.offset}) >>> 0)`;
+        const counterSize = mc.is64Bit ? 8 : 4;
+        let aliasChecks = '';
+        for (let i = 0; i < mc.aliasChecks.length; i++) {
+          const check = mc.aliasChecks[i];
+          const loadAddrExpr = check.isStatic
+            ? `${check.staticAddr}`
+            : `((c.gprU32[${check.baseReg * 2}] + ${check.offset}) >>> 0)`;
+          aliasChecks += ` && c.isIdlePollSafeAndDisjoint(${loadAddrExpr}, ${check.size}, _cPhys, ${counterSize})`;
+        }
+        skipBlock = `const _cPhys = c.tryTranslateRDRAMCounter(${counterAddrExpr}, ${mc.is64Bit});\n  if (_cPhys >= 0${aliasChecks} && !c.skipMemCounterLoop(opsExecuted, ${totalOps}, _cPhys, ${mc.delta}, ${mc.is64Bit}, ${mc.carriedStoreReg})) { return opsExecuted; }`;
       } else {
-        let addrChecks = '';
+        let addrChecks = hasInlineChecks ? 'idleAddrsSafe' : '';
         for (let i = 0; i < idlePlan.dynamicLoadChecks.length; i++) {
           const check = idlePlan.dynamicLoadChecks[i];
-          if (i > 0) {
+          if (addrChecks) {
             addrChecks += ' && ';
           }
           addrChecks += `c.isIdlePollSafeAddress((c.gprU32[${check.baseReg * 2}] + ${check.offset}) >>> 0)`;
         }
-        skipCall = `${addrChecks ? `${addrChecks} && ` : ''}!c.skipIdempotentLoop(opsExecuted, ${totalOps})`;
+        const skipCall = `${addrChecks ? `${addrChecks} && ` : ''}!c.skipIdempotentLoop(opsExecuted, ${totalOps})`;
+        skipBlock = `if (${skipCall}) { return opsExecuted; }`;
       }
-      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet haltedOps = 0;\nlet skippedIdle = false;\ndo {\nconst startedHalted = rspHalted;\n${fragment.bodyCode}opsExecuted += ${totalOps};\nif (startedHalted) { haltedOps += ${totalOps}; }\nif (!skippedIdle && rspHalted && haltedOps >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  if (${skipCall}) { return opsExecuted; }\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
+      const inlineDecl = hasInlineChecks ? 'let idleAddrsSafe = true;\n' : '';
+      const inlineReset = hasInlineChecks ? 'idleAddrsSafe = true;\n' : '';
+      bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\nlet haltedOps = 0;\nlet skippedIdle = false;\n${inlineDecl}do {\nconst startedHalted = rspHalted;\n${inlineReset}${fragment.bodyCode}opsExecuted += ${totalOps};\nif (startedHalted) { haltedOps += ${totalOps}; }\nif (!skippedIdle && rspHalted && haltedOps >= ${idlePlan.skipAfterOps}) {\n  skippedIdle = true;\n  ${skipBlock}\n}\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
     } else {
       bodyCode = `let rspHalted = rsp.halted;\nlet opsExecuted = 0;\ndo {\n${fragment.bodyCode}opsExecuted += ${totalOps};\n} while (c.canContinueSelfLoop(opsExecuted, ${totalOps}));\nreturn opsExecuted;\n`;
     }
