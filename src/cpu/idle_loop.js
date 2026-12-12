@@ -45,6 +45,14 @@ const EMPTY_DYNAMIC_LOAD_CHECKS = Object.freeze([]);
 const EMPTY_INLINE_LOAD_CHECKS = Object.freeze([]);
 const EMPTY_ALIAS_CHECKS = Object.freeze([]);
 
+// Symbolic value tags for the 2-pass in-memory counter evaluator.
+const SYM_CLEAN = 0;
+const SYM_LO = 1;
+const SYM_HI = 2;
+const SYM_LO_INC = 3;
+const SYM_CARRY = 4;
+const SYM_HI_INC = 5;
+
 // Reusable module-level scratch buffers for synchronous analyzeIdempotentSelfLoop
 // calls so rejected self-loops allocate zero heap objects and accepted loops
 // avoid transient typed-array, Map, Set, closure, and string allocations.
@@ -52,24 +60,11 @@ const scratchDeps = new Int32Array(32);
 const scratchStaticVals = new Uint32Array(32);
 const scratchFirstWriteStep = new Int32Array(32);
 const scratchLastWriteStep = new Int32Array(32);
+const scratchSym = new Uint8Array(32);
+const scratchStepRegs = { r1: 0, r2: 0, dst: 0 };
 let scratchDynLoadSteps = new Int32Array(64);
 let scratchDynLoadBases = new Uint8Array(64);
 let scratchDynLoadOffsets = new Int16Array(64);
-
-// Scratch buffers for analyzeMemCounterSelfLoop (1-2 SW instructions).
-const scratchSwSteps = new Int32Array(2);
-const scratchSwValRegs = new Uint8Array(2);
-const scratchSwIsStatic = new Uint8Array(2);
-const scratchSwStaticAddrs = new Uint32Array(2);
-const scratchSwBases = new Uint8Array(2);
-const scratchSwOffsets = new Int16Array(2);
-let scratchAllLoadSteps = new Int32Array(64);
-let scratchAllLoadOps = new Uint8Array(64);
-let scratchAllLoadRegs = new Uint8Array(64);
-let scratchAllLoadIsStatic = new Uint8Array(64);
-let scratchAllLoadStaticAddrs = new Uint32Array(64);
-let scratchAllLoadBases = new Uint8Array(64);
-let scratchAllLoadOffsets = new Int16Array(64);
 
 const scratchState = {
   writtenMask: 0,
@@ -94,37 +89,6 @@ function ensureDynamicLoadCapacity(needed) {
   scratchDynLoadSteps = nextSteps;
   scratchDynLoadBases = nextBases;
   scratchDynLoadOffsets = nextOffsets;
-}
-
-function ensureAllLoadCapacity(needed) {
-  if (needed <= scratchAllLoadSteps.length) {
-    return;
-  }
-  let nextCap = scratchAllLoadSteps.length;
-  while (nextCap < needed) {
-    nextCap *= 2;
-  }
-  const nextSteps = new Int32Array(nextCap);
-  const nextOps = new Uint8Array(nextCap);
-  const nextRegs = new Uint8Array(nextCap);
-  const nextIsStatic = new Uint8Array(nextCap);
-  const nextStaticAddrs = new Uint32Array(nextCap);
-  const nextBases = new Uint8Array(nextCap);
-  const nextOffsets = new Int16Array(nextCap);
-  nextSteps.set(scratchAllLoadSteps);
-  nextOps.set(scratchAllLoadOps);
-  nextRegs.set(scratchAllLoadRegs);
-  nextIsStatic.set(scratchAllLoadIsStatic);
-  nextStaticAddrs.set(scratchAllLoadStaticAddrs);
-  nextBases.set(scratchAllLoadBases);
-  nextOffsets.set(scratchAllLoadOffsets);
-  scratchAllLoadSteps = nextSteps;
-  scratchAllLoadOps = nextOps;
-  scratchAllLoadRegs = nextRegs;
-  scratchAllLoadIsStatic = nextIsStatic;
-  scratchAllLoadStaticAddrs = nextStaticAddrs;
-  scratchAllLoadBases = nextBases;
-  scratchAllLoadOffsets = nextOffsets;
 }
 
 function markRead(r) {
@@ -503,45 +467,59 @@ export function analyzeIdempotentSelfLoop(traceSteps) {
   };
 }
 
-function getWrittenReg(w) {
+// Decodes source registers (r1, r2) and destination register (dst) for any
+// instruction accepted by analyzeIdempotentSelfLoop.
+function decodeStepRegs(w, out) {
+  out.r1 = 0;
+  out.r2 = 0;
+  out.dst = 0;
   if (w === 0) {
-    return 0;
+    return;
   }
   const op = simpleOp(w);
   if (op === OP_SPECIAL) {
     const fn = specialOp(w);
-    if (fn === SPECIAL_JALR || PURE_SHIFT_SA_OPS.has(fn) || PURE_TWO_REG_SPECIAL_OPS.has(fn)) {
-      return rd(w);
+    if (fn === SPECIAL_SYNC) {
+      return;
+    } else if (fn === SPECIAL_JR) {
+      out.r1 = rs(w);
+    } else if (fn === SPECIAL_JALR) {
+      out.r1 = rs(w);
+      out.dst = rd(w);
+    } else if (PURE_SHIFT_SA_OPS.has(fn)) {
+      out.r1 = rt(w);
+      out.dst = rd(w);
+    } else {
+      out.r1 = rs(w);
+      out.r2 = rt(w);
+      out.dst = rd(w);
     }
-    return 0;
-  }
-  if (op === OP_REGIMM) {
+  } else if (op === OP_REGIMM) {
+    out.r1 = rs(w);
     const sub = regImmOp(w);
     if (sub === REGIMM_BLTZAL || sub === REGIMM_BGEZAL ||
         sub === REGIMM_BLTZALL || sub === REGIMM_BGEZALL) {
-      return cpu0reg.RA;
+      out.dst = cpu0reg.RA;
     }
-    return 0;
+  } else if (op === OP_JAL) {
+    out.dst = cpu0reg.RA;
+  } else if (op === OP_BEQ || op === OP_BNE || op === OP_BEQL || op === OP_BNEL) {
+    out.r1 = rs(w);
+    out.r2 = rt(w);
+  } else if (op === OP_BLEZ || op === OP_BGTZ || op === OP_BLEZL || op === OP_BGTZL) {
+    out.r1 = rs(w);
+  } else if (op === OP_LUI) {
+    out.dst = rt(w);
+  } else if (PURE_IMM_ALU_OPS.has(op)) {
+    out.r1 = rs(w);
+    out.dst = rt(w);
+  } else if (PURE_FULL_LOAD_OPS.has(op)) {
+    out.r1 = base(w);
+    out.dst = rt(w);
+  } else if (op === OP_SW) {
+    out.r1 = base(w);
+    out.r2 = rt(w);
   }
-  if (op === OP_JAL) {
-    return cpu0reg.RA;
-  }
-  if (op === OP_LUI || PURE_IMM_ALU_OPS.has(op) || PURE_FULL_LOAD_OPS.has(op)) {
-    return rt(w);
-  }
-  return 0;
-}
-
-function isRegWrittenInRange(traceSteps, reg, startStep, endStep) {
-  if (reg === 0) {
-    return false;
-  }
-  for (let i = startStep; i <= endStep; i++) {
-    if (getWrittenReg(traceSteps[i].instruction >>> 0) === reg) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function loadOpSize(op) {
@@ -564,159 +542,30 @@ function isStaticRDRAMWordAddr(addr, is64Bit) {
   if (((u & 0xc0000000) >>> 0) !== 0x80000000 || (u & 3) !== 0) {
     return false;
   }
-  const phys = u & 0x1fffffff;
-  return phys + (is64Bit ? 8 : 4) <= 0x00800000;
+  return (u & 0x1fffffff) + (is64Bit ? 8 : 4) <= 0x00800000;
 }
 
-function sameAddrExpr(aIsStatic, aStaticAddr, aBase, aOff, bIsStatic, bStaticAddr, bBase, bOff) {
-  if (aIsStatic !== bIsStatic) {
-    return false;
-  }
-  return aIsStatic
-    ? aStaticAddr === bStaticAddr
-    : (aBase === bBase && aOff === bOff);
+function sameAddr(a, b) {
+  return a.isStatic === b.isStatic && (a.isStatic ? a.addr === b.addr : (a.base === b.base && a.off === b.off));
 }
 
-function isAddrPlus4(hiIsStatic, hiStaticAddr, hiBase, hiOff, loIsStatic, loStaticAddr, loBase, loOff) {
-  if (hiIsStatic !== loIsStatic) {
-    return false;
-  }
-  return hiIsStatic
-    ? (((hiStaticAddr + 4) >>> 0) === loStaticAddr)
-    : (hiBase === loBase && (hiOff + 4) === loOff);
+function isAddrPlus4(hi, lo) {
+  return hi.isStatic === lo.isStatic &&
+    (hi.isStatic ? (((hi.addr + 4) >>> 0) === lo.addr) : (hi.base === lo.base && hi.off + 4 === lo.off));
 }
 
-// Verifies via a 2-pass taint walk across the loop back-edge that no branch,
-// memory address, or unrelated ALU instruction ever reads a register derived
-// from the in-memory counter.
-function verifyCounterNonInterference(
-  traceSteps,
-  initialTaint,
-  taintDefStepsMask,
-  allowedStepA, allowedRegA,
-  allowedStepB, allowedRegB,
-  allowedStepC, allowedRegC1, allowedRegC2,
-  allowedStepD, allowedRegD1, allowedRegD2,
-  allowedStepE, allowedRegE,
-) {
-  const totalOps = traceSteps.length;
-  let taint = initialTaint;
-
-  for (let pass = 0; pass < 2; pass++) {
-    for (let i = 0; i < totalOps; i++) {
-      const w = traceSteps[i].instruction >>> 0;
-      if (w === 0) {
-        continue;
-      }
-      const op = simpleOp(w);
-      let r1 = 0;
-      let r2 = 0;
-      let dst = 0;
-      let checkR1 = true;
-      let checkR2 = true;
-
-      if (op === OP_SPECIAL) {
-        const fn = specialOp(w);
-        if (fn === SPECIAL_SYNC) {
-          continue;
-        } else if (fn === SPECIAL_JR) {
-          r1 = rs(w);
-        } else if (fn === SPECIAL_JALR) {
-          r1 = rs(w);
-          dst = rd(w);
-        } else if (PURE_SHIFT_SA_OPS.has(fn)) {
-          r1 = rt(w);
-          dst = rd(w);
-        } else {
-          r1 = rs(w);
-          r2 = rt(w);
-          dst = rd(w);
-        }
-      } else if (op === OP_REGIMM) {
-        r1 = rs(w);
-        const sub = regImmOp(w);
-        if (sub === REGIMM_BLTZAL || sub === REGIMM_BGEZAL ||
-            sub === REGIMM_BLTZALL || sub === REGIMM_BGEZALL) {
-          dst = cpu0reg.RA;
-        }
-      } else if (op === OP_JAL) {
-        dst = cpu0reg.RA;
-      } else if (op === OP_BEQ || op === OP_BNE || op === OP_BEQL || op === OP_BNEL) {
-        r1 = rs(w);
-        r2 = rt(w);
-      } else if (op === OP_BLEZ || op === OP_BGTZ || op === OP_BLEZL || op === OP_BGTZL) {
-        r1 = rs(w);
-      } else if (op === OP_LUI) {
-        dst = rt(w);
-      } else if (PURE_IMM_ALU_OPS.has(op)) {
-        r1 = rs(w);
-        dst = rt(w);
-      } else if (PURE_FULL_LOAD_OPS.has(op)) {
-        r1 = base(w);
-        dst = rt(w);
-      } else if (op === OP_SW) {
-        r1 = base(w); // Address base is NEVER allowed to be counter-tainted.
-        r2 = rt(w);
-      }
-
-      if (i === allowedStepA && r1 === allowedRegA) {
-        checkR1 = false;
-      }
-      if (i === allowedStepB && r2 === allowedRegB) {
-        checkR2 = false;
-      }
-      if (i === allowedStepC) {
-        if (r1 === allowedRegC1 || r1 === allowedRegC2) {
-          checkR1 = false;
-        }
-        if (r2 === allowedRegC1 || r2 === allowedRegC2) {
-          checkR2 = false;
-        }
-      }
-      if (i === allowedStepD) {
-        if (r1 === allowedRegD1 || r1 === allowedRegD2) {
-          checkR1 = false;
-        }
-        if (r2 === allowedRegD1 || r2 === allowedRegD2) {
-          checkR2 = false;
-        }
-      }
-      if (i === allowedStepE && r2 === allowedRegE) {
-        checkR2 = false;
-      }
-
-      if (checkR1 && r1 !== 0 && (taint & (1 << r1)) !== 0) {
-        return false;
-      }
-      if (checkR2 && r2 !== 0 && (taint & (1 << r2)) !== 0) {
-        return false;
-      }
-
-      if (dst !== 0) {
-        if ((taintDefStepsMask & (1 << i)) !== 0) {
-          taint |= 1 << dst;
-        } else {
-          taint &= ~(1 << dst);
-        }
-      }
-    }
-  }
-  return true;
-}
-
+// Recognizes 32-bit (`*p += delta`, normal or rotated) and 64-bit big-endian
+// (`(*hi, *lo) += delta` via ADDIU + SLTIU/SLTU carry + ADDU) RDRAM counter
+// idle loops using a single 2-pass symbolic abstract walk across the back-edge.
 function analyzeMemCounterSelfLoop(traceSteps, swCount, skipAfterIterations) {
   const totalOps = traceSteps.length;
-  // Bitmask over step indices is 32-bit; counter loops are small (<= 16 non-NOP ops).
-  if (totalOps > 31) {
-    return null;
-  }
-
   const writtenMask = scratchState.writtenMask;
+
+  // Pass 0: collect address expressions for all loads and the 1-2 SW stores.
   scratchStaticVals[0] = 0;
   let staticMask = 1;
-  let swIdx = 0;
-  let loadCount = 0;
-
+  const stores = [];
+  const loads = [];
   for (let i = 0; i < totalOps; i++) {
     const w = traceSteps[i].instruction >>> 0;
     if (w === 0) {
@@ -747,16 +596,8 @@ function analyzeMemCounterSelfLoop(traceSteps, swCount, skipAfterIterations) {
       const b = base(w);
       const t = rt(w);
       const off = imms(w);
-      const isStatic = (staticMask & (1 << b)) !== 0 ? 1 : 0;
-      ensureAllLoadCapacity(loadCount + 1);
-      scratchAllLoadSteps[loadCount] = i;
-      scratchAllLoadOps[loadCount] = op;
-      scratchAllLoadRegs[loadCount] = t;
-      scratchAllLoadIsStatic[loadCount] = isStatic;
-      scratchAllLoadStaticAddrs[loadCount] = isStatic ? ((scratchStaticVals[b] + off) >>> 0) : 0;
-      scratchAllLoadBases[loadCount] = b;
-      scratchAllLoadOffsets[loadCount] = off;
-      loadCount++;
+      const isStatic = (staticMask & (1 << b)) !== 0;
+      loads.push({ step: i, op, dst: t, isStatic, addr: isStatic ? ((scratchStaticVals[b] + off) >>> 0) : 0, base: b, off });
       if (t !== 0) {
         staticMask &= ~(1 << t);
       }
@@ -764,332 +605,195 @@ function analyzeMemCounterSelfLoop(traceSteps, swCount, skipAfterIterations) {
       const b = base(w);
       const valReg = rt(w);
       const off = imms(w);
-      if (valReg === 0) {
+      const isStatic = (staticMask & (1 << b)) !== 0;
+      if (valReg === 0 || (!isStatic && (writtenMask & (1 << b)) !== 0)) {
         return null;
       }
-      const isStatic = (staticMask & (1 << b)) !== 0 ? 1 : 0;
-      if (!isStatic && (writtenMask & (1 << b)) !== 0) {
-        return null;
-      }
-      scratchSwSteps[swIdx] = i;
-      scratchSwValRegs[swIdx] = valReg;
-      scratchSwIsStatic[swIdx] = isStatic;
-      scratchSwStaticAddrs[swIdx] = isStatic ? ((scratchStaticVals[b] + off) >>> 0) : 0;
-      scratchSwBases[swIdx] = b;
-      scratchSwOffsets[swIdx] = off;
-      swIdx++;
+      stores.push({ step: i, valReg, isStatic, addr: isStatic ? ((scratchStaticVals[b] + off) >>> 0) : 0, base: b, off });
     } else {
-      const dst = getWrittenReg(w);
-      if (dst !== 0) {
-        staticMask &= ~(1 << dst);
+      decodeStepRegs(w, scratchStepRegs);
+      if (scratchStepRegs.dst !== 0) {
+        staticMask &= ~(1 << scratchStepRegs.dst);
       }
     }
   }
 
+  // Identify counter target store(s) and matching LW load(s).
   let is64Bit = false;
-  let counterIsStatic;
-  let counterStaticAddr;
-  let counterBaseReg;
-  let counterOffset;
-  let delta = 0;
-  let carriedStoreReg = 0;
-  let counterLoadIdxA;
-  let counterLoadIdxB = -1;
-
+  let swHi = null;
+  let swLo;
   if (swCount === 1) {
-    const swStep = scratchSwSteps[0];
-    const storeReg = scratchSwValRegs[0];
-    const swStatic = scratchSwIsStatic[0];
-    const swStaticAddr = scratchSwStaticAddrs[0];
-    const swBase = scratchSwBases[0];
-    const swOff = scratchSwOffsets[0];
-    if (swStatic && !isStaticRDRAMWordAddr(swStaticAddr, false)) {
+    swLo = stores[0];
+    if (swLo.isStatic && !isStaticRDRAMWordAddr(swLo.addr, false)) {
       return null;
     }
-
-    // Find the unique LW loading from the exact same counter address.
-    let lwIdx = -1;
-    for (let i = 0; i < loadCount; i++) {
-      if (sameAddrExpr(
-        scratchAllLoadIsStatic[i], scratchAllLoadStaticAddrs[i], scratchAllLoadBases[i], scratchAllLoadOffsets[i],
-        swStatic, swStaticAddr, swBase, swOff,
-      )) {
-        if (scratchAllLoadOps[i] !== OP_LW || lwIdx !== -1) {
-          return null;
-        }
-        lwIdx = i;
-      }
-    }
-    if (lwIdx === -1) {
-      return null;
-    }
-    const lwStep = scratchAllLoadSteps[lwIdx];
-    const loadReg = scratchAllLoadRegs[lwIdx];
-    if (loadReg === 0) {
-      return null;
-    }
-
-    // Match ADDIU storeReg = loadReg + delta in normal (lw < add < sw) or
-    // rotated (sw < lw < add) order.
-    let addStep = -1;
-    if (lwStep < swStep) {
-      for (let i = lwStep + 1; i < swStep; i++) {
-        const w = traceSteps[i].instruction >>> 0;
-        if (simpleOp(w) === OP_ADDIU && rt(w) === storeReg && rs(w) === loadReg) {
-          addStep = i;
-          delta = imms(w);
-          break;
-        }
-      }
-      if (addStep === -1 || delta === 0) {
-        return null;
-      }
-      if (isRegWrittenInRange(traceSteps, loadReg, lwStep + 1, addStep - 1) ||
-          isRegWrittenInRange(traceSteps, storeReg, addStep + 1, swStep - 1)) {
-        return null;
-      }
-    } else {
-      for (let i = lwStep + 1; i < totalOps; i++) {
-        const w = traceSteps[i].instruction >>> 0;
-        if (simpleOp(w) === OP_ADDIU && rt(w) === storeReg && rs(w) === loadReg) {
-          addStep = i;
-          delta = imms(w);
-          break;
-        }
-      }
-      if (addStep === -1 || delta === 0) {
-        return null;
-      }
-      if (isRegWrittenInRange(traceSteps, storeReg, 0, swStep - 1) ||
-          isRegWrittenInRange(traceSteps, loadReg, lwStep + 1, addStep - 1) ||
-          isRegWrittenInRange(traceSteps, storeReg, addStep + 1, totalOps - 1)) {
-        return null;
-      }
-      carriedStoreReg = storeReg;
-    }
-
-    const defMask = (1 << lwStep) | (1 << addStep);
-    const initialTaint = carriedStoreReg !== 0 ? (1 << carriedStoreReg) : 0;
-    if (!verifyCounterNonInterference(
-      traceSteps, initialTaint, defMask,
-      addStep, loadReg,
-      swStep, storeReg,
-      -1, 0, 0,
-      -1, 0, 0,
-      -1, 0,
-    )) {
-      return null;
-    }
-
-    counterIsStatic = swStatic === 1;
-    counterStaticAddr = swStaticAddr;
-    counterBaseReg = swBase;
-    counterOffset = swOff;
-    counterLoadIdxA = lwIdx;
+  } else if (isAddrPlus4(stores[0], stores[1])) {
+    is64Bit = true;
+    swHi = stores[0];
+    swLo = stores[1];
+  } else if (isAddrPlus4(stores[1], stores[0])) {
+    is64Bit = true;
+    swHi = stores[1];
+    swLo = stores[0];
   } else {
-    // 64-bit big-endian RDRAM counter (2 SWs to [addrHi] and [addrHi + 4]).
-    let hiSw;
-    let loSw;
-    if (isAddrPlus4(
-      scratchSwIsStatic[0], scratchSwStaticAddrs[0], scratchSwBases[0], scratchSwOffsets[0],
-      scratchSwIsStatic[1], scratchSwStaticAddrs[1], scratchSwBases[1], scratchSwOffsets[1],
-    )) {
-      hiSw = 0;
-      loSw = 1;
-    } else if (isAddrPlus4(
-      scratchSwIsStatic[1], scratchSwStaticAddrs[1], scratchSwBases[1], scratchSwOffsets[1],
-      scratchSwIsStatic[0], scratchSwStaticAddrs[0], scratchSwBases[0], scratchSwOffsets[0],
-    )) {
-      hiSw = 1;
-      loSw = 0;
-    } else {
-      return null;
-    }
+    return null;
+  }
+  if (is64Bit && swHi.isStatic && !isStaticRDRAMWordAddr(swHi.addr, true)) {
+    return null;
+  }
 
-    const swHiStep = scratchSwSteps[hiSw];
-    const swLoStep = scratchSwSteps[loSw];
-    const newHiReg = scratchSwValRegs[hiSw];
-    const newLoReg = scratchSwValRegs[loSw];
-    const hiStatic = scratchSwIsStatic[hiSw];
-    const hiStaticAddr = scratchSwStaticAddrs[hiSw];
-    const hiBase = scratchSwBases[hiSw];
-    const hiOff = scratchSwOffsets[hiSw];
-    const loStatic = scratchSwIsStatic[loSw];
-    const loStaticAddr = scratchSwStaticAddrs[loSw];
-    const loBase = scratchSwBases[loSw];
-    const loOff = scratchSwOffsets[loSw];
-
-    if (hiStatic && !isStaticRDRAMWordAddr(hiStaticAddr, true)) {
-      return null;
-    }
-
-    let lwHiIdx = -1;
-    let lwLoIdx = -1;
-    for (let i = 0; i < loadCount; i++) {
-      if (sameAddrExpr(
-        scratchAllLoadIsStatic[i], scratchAllLoadStaticAddrs[i], scratchAllLoadBases[i], scratchAllLoadOffsets[i],
-        hiStatic, hiStaticAddr, hiBase, hiOff,
-      )) {
-        if (scratchAllLoadOps[i] !== OP_LW || lwHiIdx !== -1) {
-          return null;
-        }
-        lwHiIdx = i;
-      } else if (sameAddrExpr(
-        scratchAllLoadIsStatic[i], scratchAllLoadStaticAddrs[i], scratchAllLoadBases[i], scratchAllLoadOffsets[i],
-        loStatic, loStaticAddr, loBase, loOff,
-      )) {
-        if (scratchAllLoadOps[i] !== OP_LW || lwLoIdx !== -1) {
-          return null;
-        }
-        lwLoIdx = i;
+  let lwLo = null;
+  let lwHi = null;
+  for (let i = 0; i < loads.length; i++) {
+    const load = loads[i];
+    if (sameAddr(load, swLo)) {
+      if (load.op !== OP_LW || load.dst === 0 || lwLo !== null) {
+        return null;
       }
-    }
-    if (lwHiIdx === -1 || lwLoIdx === -1) {
-      return null;
-    }
-
-    const lwHiStep = scratchAllLoadSteps[lwHiIdx];
-    const lwLoStep = scratchAllLoadSteps[lwLoIdx];
-    const hiReg = scratchAllLoadRegs[lwHiIdx];
-    const loReg = scratchAllLoadRegs[lwLoIdx];
-    if (hiReg === 0 || loReg === 0 || lwHiStep >= swHiStep || lwLoStep >= swLoStep) {
-      return null;
-    }
-
-    // 1. ADDIU newLoReg = loReg + delta (positive 16-bit delta).
-    let addLoStep = -1;
-    for (let i = lwLoStep + 1; i < swLoStep; i++) {
-      const w = traceSteps[i].instruction >>> 0;
-      if (simpleOp(w) === OP_ADDIU && rt(w) === newLoReg && rs(w) === loReg) {
-        const d = imms(w);
-        if (d > 0) {
-          addLoStep = i;
-          delta = d;
-          break;
-        }
+      lwLo = load;
+    } else if (is64Bit && sameAddr(load, swHi)) {
+      if (load.op !== OP_LW || load.dst === 0 || lwHi !== null) {
+        return null;
       }
+      lwHi = load;
     }
-    if (addLoStep === -1) {
-      return null;
-    }
-    if (isRegWrittenInRange(traceSteps, loReg, lwLoStep + 1, addLoStep - 1) ||
-        isRegWrittenInRange(traceSteps, newLoReg, addLoStep + 1, swLoStep - 1)) {
-      return null;
-    }
+  }
+  if (lwLo === null || (is64Bit && (lwHi === null || lwHi.step >= swHi.step || lwLo.step >= swLo.step))) {
+    return null;
+  }
 
-    // 2. Carry: SLTIU carryReg = (newLoReg < delta) or SLTU carryReg = (newLoReg < loReg).
-    let carryStep = -1;
-    let carryReg = 0;
-    let carryUsesLo = false;
-    for (let i = addLoStep + 1; i < swHiStep; i++) {
+  const rotated = !is64Bit && swLo.step < lwLo.step;
+  const carriedStoreReg = rotated ? swLo.valReg : 0;
+
+  // 2-pass symbolic evaluation across the loop back-edge proves exact counter
+  // arithmetic, absence of clobbers, and zero interference with any branch,
+  // load/store address, or unrelated ALU instruction.
+  scratchSym.fill(SYM_CLEAN);
+  let delta = 0;
+  let verifiedLoSw = false;
+  let verifiedHiSw = !is64Bit;
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < totalOps; i++) {
       const w = traceSteps[i].instruction >>> 0;
+      if (w === 0) {
+        continue;
+      }
       const op = simpleOp(w);
-      if (op === OP_SLTIU && rs(w) === newLoReg && imm(w) === delta && rt(w) !== 0) {
-        carryStep = i;
-        carryReg = rt(w);
-        break;
-      }
-      if (op === OP_SPECIAL && specialOp(w) === SPECIAL_SLTU &&
-          rs(w) === newLoReg && rt(w) === loReg && rd(w) !== 0 && newLoReg !== loReg) {
-        carryStep = i;
-        carryReg = rd(w);
-        carryUsesLo = true;
-        break;
-      }
-    }
-    if (carryStep === -1) {
-      return null;
-    }
-    if (isRegWrittenInRange(traceSteps, newLoReg, addLoStep + 1, carryStep - 1) ||
-        (carryUsesLo && isRegWrittenInRange(traceSteps, loReg, lwLoStep + 1, carryStep - 1))) {
-      return null;
-    }
 
-    // 3. High word increment: ADDU newHiReg = hiReg + carryReg (either operand order).
-    let addHiStep = -1;
-    const addHiStart = Math.max(lwHiStep, carryStep) + 1;
-    for (let i = addHiStart; i < swHiStep; i++) {
-      const w = traceSteps[i].instruction >>> 0;
-      if (simpleOp(w) === OP_SPECIAL && specialOp(w) === SPECIAL_ADDU && rd(w) === newHiReg) {
+      if (i === lwLo.step) {
+        if (scratchSym[base(w)] !== SYM_CLEAN) {
+          return null;
+        }
+        scratchSym[lwLo.dst] = SYM_LO;
+        continue;
+      }
+      if (is64Bit && i === lwHi.step) {
+        if (scratchSym[base(w)] !== SYM_CLEAN) {
+          return null;
+        }
+        scratchSym[lwHi.dst] = SYM_HI;
+        continue;
+      }
+      if (i === swLo.step) {
+        if (scratchSym[base(w)] !== SYM_CLEAN) {
+          return null;
+        }
+        if (!(rotated && pass === 0)) {
+          if (scratchSym[swLo.valReg] !== SYM_LO_INC) {
+            return null;
+          }
+          if (pass === 1) {
+            verifiedLoSw = true;
+          }
+        }
+        continue;
+      }
+      if (is64Bit && i === swHi.step) {
+        if (scratchSym[base(w)] !== SYM_CLEAN || scratchSym[swHi.valReg] !== SYM_HI_INC) {
+          return null;
+        }
+        if (pass === 1) {
+          verifiedHiSw = true;
+        }
+        continue;
+      }
+      if (op === OP_ADDIU && scratchSym[rs(w)] === SYM_LO) {
+        const d = imms(w);
+        const t = rt(w);
+        if (t === 0 || d === 0 || (is64Bit && d <= 0) || (delta !== 0 && delta !== d)) {
+          return null;
+        }
+        delta = d;
+        scratchSym[t] = SYM_LO_INC;
+        continue;
+      }
+      if (is64Bit && op === OP_SLTIU && scratchSym[rs(w)] === SYM_LO_INC && imm(w) === delta && rt(w) !== 0) {
+        scratchSym[rt(w)] = SYM_CARRY;
+        continue;
+      }
+      if (is64Bit && op === OP_SPECIAL) {
+        const fn = specialOp(w);
         const s = rs(w);
         const t = rt(w);
-        if ((s === hiReg && t === carryReg) || (s === carryReg && t === hiReg)) {
-          addHiStep = i;
-          break;
+        const d = rd(w);
+        if (fn === SPECIAL_SLTU && d !== 0 && scratchSym[s] === SYM_LO_INC && scratchSym[t] === SYM_LO) {
+          scratchSym[d] = SYM_CARRY;
+          continue;
+        }
+        if (fn === SPECIAL_ADDU && d !== 0 &&
+            ((scratchSym[s] === SYM_HI && scratchSym[t] === SYM_CARRY) ||
+             (scratchSym[s] === SYM_CARRY && scratchSym[t] === SYM_HI))) {
+          scratchSym[d] = SYM_HI_INC;
+          continue;
         }
       }
-    }
-    if (addHiStep === -1) {
-      return null;
-    }
-    if (isRegWrittenInRange(traceSteps, hiReg, lwHiStep + 1, addHiStep - 1) ||
-        isRegWrittenInRange(traceSteps, carryReg, carryStep + 1, addHiStep - 1) ||
-        isRegWrittenInRange(traceSteps, newHiReg, addHiStep + 1, swHiStep - 1)) {
-      return null;
-    }
 
-    const defMask = (1 << lwHiStep) | (1 << lwLoStep) | (1 << addLoStep) | (1 << carryStep) | (1 << addHiStep);
-    if (!verifyCounterNonInterference(
-      traceSteps, 0, defMask,
-      addLoStep, loReg,
-      swLoStep, newLoReg,
-      carryStep, newLoReg, carryUsesLo ? loReg : 0,
-      addHiStep, hiReg, carryReg,
-      swHiStep, newHiReg,
-    )) {
-      return null;
+      decodeStepRegs(w, scratchStepRegs);
+      if ((scratchStepRegs.r1 !== 0 && scratchSym[scratchStepRegs.r1] !== SYM_CLEAN) ||
+          (scratchStepRegs.r2 !== 0 && scratchSym[scratchStepRegs.r2] !== SYM_CLEAN)) {
+        return null;
+      }
+      if (scratchStepRegs.dst !== 0) {
+        scratchSym[scratchStepRegs.dst] = SYM_CLEAN;
+      }
     }
+  }
 
-    is64Bit = true;
-    counterIsStatic = hiStatic === 1;
-    counterStaticAddr = hiStaticAddr;
-    counterBaseReg = hiBase;
-    counterOffset = hiOff;
-    counterLoadIdxA = lwHiIdx;
-    counterLoadIdxB = lwLoIdx;
+  if (delta === 0 || !verifiedLoSw || !verifiedHiSw) {
+    return null;
   }
 
   // Validate all non-counter loads: each must be safe and disjoint from the counter.
+  const counterTarget = is64Bit ? swHi : swLo;
   const counterSize = is64Bit ? 8 : 4;
-  const counterPhys = counterIsStatic ? (counterStaticAddr & 0x1fffffff) : -1;
+  const counterPhys = counterTarget.isStatic ? (counterTarget.addr & 0x1fffffff) : -1;
   let aliasChecks = EMPTY_ALIAS_CHECKS;
-  for (let i = 0; i < loadCount; i++) {
-    if (i === counterLoadIdxA || i === counterLoadIdxB) {
+
+  for (let i = 0; i < loads.length; i++) {
+    const load = loads[i];
+    if (load === lwLo || load === lwHi) {
       continue;
     }
-    const loadSize = loadOpSize(scratchAllLoadOps[i]);
-    const loadIsStatic = scratchAllLoadIsStatic[i] === 1;
-    if (loadIsStatic) {
-      const loadAddr = scratchAllLoadStaticAddrs[i];
-      if (!isIdlePollSafeAddress(loadAddr)) {
+    const size = loadOpSize(load.op);
+    if (load.isStatic) {
+      if (!isIdlePollSafeAddress(load.addr)) {
         return null;
       }
-      if (counterIsStatic) {
-        const u = loadAddr >>> 0;
-        if (((u & 0xc0000000) >>> 0) === 0x80000000) {
-          const loadPhys = u & 0x1fffffff;
-          if (loadPhys < 0x00800000 && loadPhys + loadSize > counterPhys && loadPhys < counterPhys + counterSize) {
-            return null;
-          }
-        } else {
-          // TLB-mapped static VA could alias physical counter; verify at runtime.
-          if (aliasChecks === EMPTY_ALIAS_CHECKS) {
-            aliasChecks = [];
-          }
-          aliasChecks.push({ isStatic: true, staticAddr: loadAddr, baseReg: 0, offset: 0, size: loadSize });
+      if (counterTarget.isStatic && (((load.addr >>> 0) & 0xc0000000) >>> 0) === 0x80000000) {
+        const loadPhys = load.addr & 0x1fffffff;
+        if (loadPhys < 0x00800000 && loadPhys + size > counterPhys && loadPhys < counterPhys + counterSize) {
+          return null;
         }
-      } else {
-        if (aliasChecks === EMPTY_ALIAS_CHECKS) {
-          aliasChecks = [];
-        }
-        aliasChecks.push({ isStatic: true, staticAddr: loadAddr, baseReg: 0, offset: 0, size: loadSize });
+        continue;
       }
+      if (aliasChecks === EMPTY_ALIAS_CHECKS) {
+        aliasChecks = [];
+      }
+      aliasChecks.push({ isStatic: true, staticAddr: load.addr, baseReg: 0, offset: 0, size });
     } else {
-      const stepIdx = scratchAllLoadSteps[i];
-      const b = scratchAllLoadBases[i];
-      const off = scratchAllLoadOffsets[i];
-      const writtenAtOrBefore = scratchFirstWriteStep[b] !== -1 && scratchFirstWriteStep[b] <= stepIdx;
-      const writtenAtOrAfter = scratchLastWriteStep[b] >= stepIdx;
+      const writtenAtOrBefore = scratchFirstWriteStep[load.base] !== -1 && scratchFirstWriteStep[load.base] <= load.step;
+      const writtenAtOrAfter = scratchLastWriteStep[load.base] >= load.step;
       if (writtenAtOrBefore && writtenAtOrAfter) {
         return null;
       }
@@ -1099,16 +803,16 @@ function analyzeMemCounterSelfLoop(traceSteps, swCount, skipAfterIterations) {
       let dup = false;
       for (let j = 0; j < aliasChecks.length; j++) {
         const ex = aliasChecks[j];
-        if (!ex.isStatic && ex.baseReg === b && ex.offset === off) {
-          if (loadSize > ex.size) {
-            ex.size = loadSize;
+        if (!ex.isStatic && ex.baseReg === load.base && ex.offset === load.off) {
+          if (size > ex.size) {
+            ex.size = size;
           }
           dup = true;
           break;
         }
       }
       if (!dup) {
-        aliasChecks.push({ isStatic: false, staticAddr: 0, baseReg: b, offset: off, size: loadSize });
+        aliasChecks.push({ isStatic: false, staticAddr: 0, baseReg: load.base, offset: load.off, size });
       }
     }
   }
@@ -1121,10 +825,10 @@ function analyzeMemCounterSelfLoop(traceSteps, swCount, skipAfterIterations) {
     inlineLoadChecks: EMPTY_INLINE_LOAD_CHECKS,
     memCounter: {
       is64Bit,
-      isStatic: counterIsStatic,
-      staticAddr: counterStaticAddr,
-      baseReg: counterBaseReg,
-      offset: counterOffset,
+      isStatic: counterTarget.isStatic,
+      staticAddr: counterTarget.addr,
+      baseReg: counterTarget.base,
+      offset: counterTarget.off,
       delta,
       carriedStoreReg,
       aliasChecks,

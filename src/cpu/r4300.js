@@ -1176,7 +1176,7 @@ export class CPU0 {
     return phys + loadSize <= counterPhys || phys >= counterPhys + counterSize;
   }
 
-  skipMemCounterLoop(opsExecuted, loopOps, counterPhys, delta, is64Bit, carriedStoreReg) {
+  prepareSelfLoopSkip(opsExecuted) {
     if (performanceProfile.enabled) {
       performanceProfile.counters.speedHackAttempts++;
     }
@@ -1184,14 +1184,28 @@ export class CPU0 {
       if (performanceProfile.enabled) {
         performanceProfile.counters.speedHackRSPActive++;
       }
-      return true;
+      return 1;
     }
 
     const firedEvent = this.eventQueue.firstEvent !== null &&
       (opsExecuted - this.fragmentCycles) >= this.eventQueue.cyclesToFirstEvent;
     this.syncFragmentCycles(opsExecuted);
-    if (firedEvent || this.stuffToDo) {
-      return false;
+    return (firedEvent || this.stuffToDo) ? -1 : 0;
+  }
+
+  commitSelfLoopSkip(toSkip) {
+    this.eventQueue.cyclesToFirstEvent -= toSkip;
+    this.controlCountValue += toSkip;
+    if (performanceProfile.enabled) {
+      performanceProfile.counters.speedHackActivations++;
+      performanceProfile.counters.speedHackSkippedCycles += toSkip;
+    }
+  }
+
+  skipMemCounterLoop(opsExecuted, loopOps, counterPhys, delta, is64Bit, carriedStoreReg) {
+    const status = this.prepareSelfLoopSkip(opsExecuted);
+    if (status !== 0) {
+      return status > 0;
     }
 
     // Skip `iters - 1` whole iterations so at least 1 real iteration runs
@@ -1208,18 +1222,12 @@ export class CPU0 {
           this.ramDV.setUint32(counterPhys + 4, Number(next & 0xffffffffn), false);
         } else {
           const cur = this.ramDV.getUint32(counterPhys, false);
-          const next = (cur + Math.imul(iters | 0, delta | 0)) >>> 0;
-          this.ramDV.setUint32(counterPhys, next, false);
+          this.ramDV.setUint32(counterPhys, (cur + Math.imul(iters | 0, delta | 0)) >>> 0, false);
           if (carriedStoreReg !== 0) {
             this.advanceCounterReg(carriedStoreReg, iters, delta, false);
           }
         }
-        this.eventQueue.cyclesToFirstEvent -= toSkip;
-        this.controlCountValue += toSkip;
-        if (performanceProfile.enabled) {
-          performanceProfile.counters.speedHackActivations++;
-          performanceProfile.counters.speedHackSkippedCycles += toSkip;
-        }
+        this.commitSelfLoopSkip(toSkip);
       }
     }
 
@@ -1248,21 +1256,9 @@ export class CPU0 {
   }
 
   skipSelfLoopCycles(opsExecuted, loopOps, counterReg, counterDelta, counterIs64Bit) {
-    if (performanceProfile.enabled) {
-      performanceProfile.counters.speedHackAttempts++;
-    }
-    if (!rsp.halted) {
-      if (performanceProfile.enabled) {
-        performanceProfile.counters.speedHackRSPActive++;
-      }
-      return true;
-    }
-
-    const firedEvent = this.eventQueue.firstEvent !== null &&
-      (opsExecuted - this.fragmentCycles) >= this.eventQueue.cyclesToFirstEvent;
-    this.syncFragmentCycles(opsExecuted);
-    if (firedEvent || this.stuffToDo) {
-      return false;
+    const status = this.prepareSelfLoopSkip(opsExecuted);
+    if (status !== 0) {
+      return status > 0;
     }
 
     // Respect all queued events including kEventRunForCycles so cpu.run(cycles)
@@ -1271,15 +1267,10 @@ export class CPU0 {
       const iters = Math.floor((this.eventQueue.cyclesToFirstEvent - 1) / loopOps);
       const toSkip = iters * loopOps;
       if (toSkip > 0) {
-        this.eventQueue.cyclesToFirstEvent -= toSkip;
-        this.controlCountValue += toSkip;
         if (counterReg !== 0) {
           this.advanceCounterReg(counterReg, iters, counterDelta, counterIs64Bit);
         }
-        if (performanceProfile.enabled) {
-          performanceProfile.counters.speedHackActivations++;
-          performanceProfile.counters.speedHackSkippedCycles += toSkip;
-        }
+        this.commitSelfLoopSkip(toSkip);
       }
     }
 
