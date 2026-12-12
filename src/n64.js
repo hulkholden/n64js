@@ -7,6 +7,7 @@ import { Breakpoints } from './debug/breakpoints.js';
 import { Controllers } from './controllers.js';
 import { Joybus } from './joybus.js';
 import { Debugger } from './debug/debugger.js';
+import { getDemoIdFromSearch, loadDemoById } from './demos.js';
 import { fixRomByteOrder } from './endian.js';
 import { toString32 } from './format.js';
 import { FramePacer } from './frame_pacer.js';
@@ -28,6 +29,8 @@ const kCyclesPerUpdate = 100_000_000;
 let stats = null;
 let running = false;
 let animationFrame = null;
+let demoLoadController = null;
+let audioUnlockAttached = false;
 const framePacer = new FramePacer();
 const resetCallbacks = [];
 
@@ -52,6 +55,34 @@ const joybus = new Joybus(hardware, controllers.inputs);
 const ui = new UI();
 let dbg = null; // FIXME: can't use debugger as a variable name - fix this when wrapping in a class.
 
+function cancelPendingDemoLoad() {
+  if (demoLoadController) {
+    demoLoadController.abort();
+    demoLoadController = null;
+  }
+}
+
+function resumeAudio() {
+  const audioContext = hardware.aiRegDevice.audioContext;
+  if (!audioContext) {
+    return;
+  }
+  audioContext.resume().catch(err => console.warn('Unable to resume audio:', err));
+  if (audioContext.state === 'suspended' && !audioUnlockAttached) {
+    audioUnlockAttached = true;
+    const unlock = () => {
+      audioUnlockAttached = false;
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      if (running) {
+        audioContext.resume().catch(err => console.warn('Unable to resume audio:', err));
+      }
+    };
+    window.addEventListener('pointerdown', unlock);
+    window.addEventListener('keydown', unlock);
+  }
+}
+
 function setRunning(value) {
   resetFrameTime();
   if (animationFrame !== null) {
@@ -61,7 +92,7 @@ function setRunning(value) {
   framePacer.reset();
   running = value;
   if (running) {
-    hardware.aiRegDevice.audioContext.resume().catch(err => console.warn('Unable to resume audio:', err));
+    resumeAudio();
   }
   ui.setRunning(value);
 }
@@ -130,12 +161,44 @@ n64js.ui = () => ui;
 n64js.debugger = () => dbg;
 
 n64js.loadRomAndStartRunning = (arrayBuffer) => {
+  cancelPendingDemoLoad();
   loadRom(arrayBuffer);
   n64js.reset();
   dbg.hide();
   // TODO: this seems a bit hacky.
   setRunning(false);
   n64js.toggleRun();
+};
+
+n64js.loadDemo = async (demoId, options) => {
+  cancelPendingDemoLoad();
+  const controller = new AbortController();
+  demoLoadController = controller;
+
+  const titleEl = document.getElementById('title');
+  titleEl.textContent = `n64js - Loading ${demoId}...`;
+
+  try {
+    const { romBuffer } = await loadDemoById(demoId, {
+      ...options,
+      signal: controller.signal,
+    });
+    if (demoLoadController !== controller) {
+      return;
+    }
+    demoLoadController = null;
+    n64js.loadRomAndStartRunning(romBuffer);
+  } catch (err) {
+    if (demoLoadController === controller) {
+      demoLoadController = null;
+    }
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return;
+    }
+    titleEl.textContent = rominfo.name ? `n64js - ${rominfo.name}` : 'n64js';
+    console.error('Failed to load demo:', err);
+    ui.displayError(err.message);
+  }
 };
 
 function recordTimeline() {
@@ -339,6 +402,11 @@ n64js.init = () => {
   dbg = new Debugger();
   initialiseRenderer(document.getElementById('display'));
   ui.domLoaded();
+
+  const demoId = getDemoIdFromSearch(window.location.search);
+  if (demoId) {
+    n64js.loadDemo(demoId);
+  }
 };
 
 n64js.togglePerformance = () => {
