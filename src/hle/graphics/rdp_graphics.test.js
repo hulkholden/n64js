@@ -82,6 +82,39 @@ describe('raw RDP graphics', () => {
     expect(draw.coords[2]).toBe(perspective ? 8 : 4);
   });
 
+  test.each([0.25, 0.75])('keeps attributes fixed to a sloping major edge at fractional X %s', fraction => {
+    const { state, renderer, command } = setup();
+    state.rdpOtherModeH = gbi.G_TP_MASK;
+    const packet = trianglePacket({ zbuffer: true });
+    // XH is specified at floor(YH). Both upper edges start at the same
+    // point at YH = 0.5. The major edge moves 1/4 pixel per scanline.
+    const xh = (2 + fraction) * 65536;
+    packet[0] = (packet[0] & ~0x3fff) | 42; // YL = 10.5
+    packet[1] = (10 << 16) | 2; // YM = 2.5
+    packet[2] = xh + 5.625 * 65536;
+    packet[3] = -0.375 * 65536;
+    packet[4] = xh;
+    packet[5] = 0.25 * 65536;
+    packet[6] = xh - 1.25 * 65536;
+    packet[7] = 2.75 * 65536;
+    packet[41] = 0x04000000; // dZ/dX
+    let draw;
+    renderer.flushTris = tb => { draw = tb; };
+    command(packet);
+    expect(draw.numTris).toBe(4);
+    // d/de is zero for all attributes. The edge vertices must agree
+    // at the top, at both sides of the split and at the bottom.
+    for (const i of [0, 1, 2, 3, 4, 6, 8, 9, 11]) {
+      expect(draw.coords[i * 2]).toBeCloseTo(0);
+      expect(draw.positions[i * 4 + 3]).toBeCloseTo(2);
+      expect(draw.positions[i * 4 + 2]).toBeCloseTo(0);
+      expect(draw.colours[i]).toBe(0xff000000);
+    }
+    // The minor edge is five pixels away at the split.
+    expect(draw.coords[5 * 2]).toBeCloseTo(5 * 8 * 1024 / (16384 - 5 * 1024));
+    expect(draw.colours[5]).toBe(0xff000050);
+  });
+
   test('loads texture bytes into persistent TMEM and observes the selected tile at draw time', async () => {
     const { state, ram, renderer, command } = setup();
     const { hardware } = await createHeadlessEmulator({
