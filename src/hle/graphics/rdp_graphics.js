@@ -137,7 +137,10 @@ export class RDPGraphics extends GBIMicrocode {
 
     const vertex = (index, x, y) => {
       const v = this.vertices[index];
-      const offsetX = x - Math.floor(majorX(y));
+      // d/de follows the fractional major edge. Only YH is rounded down
+      // to a scanline. Snapping X here shifts S/T/W, Z and shade every
+      // time the edge crosses a pixel boundary.
+      const offsetX = x - majorX(y);
       const offsetY = y - yBase;
       let w = 1;
       if (tri.texture) {
