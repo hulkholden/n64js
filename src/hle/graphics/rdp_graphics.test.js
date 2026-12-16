@@ -137,6 +137,19 @@ describe('raw RDP graphics', () => {
     expect(draw.colours[5]).toBe(0xff000050);
   });
 
+  test('defaults non-Z raw RDP triangles to NDC -1 (hardware Z = 0)', () => {
+    const { state, renderer, command } = setup();
+    state.rdpOtherModeH = gbi.G_TP_MASK;
+    let draw;
+    renderer.flushTris = tb => {
+      draw = { positions: [...tb.positions.slice(0, tb.numTris * 12)] };
+    };
+    command(trianglePacket({ zbuffer: false }));
+    for (let i = 0; i < draw.positions.length; i += 4) {
+      expect(draw.positions[i + 2] / draw.positions[i + 3]).toBeCloseTo(-1);
+    }
+  });
+
   test('loads texture bytes into persistent TMEM and observes the selected tile at draw time', async () => {
     const { state, ram, renderer, command } = setup();
     const { hardware } = await createHeadlessEmulator({
