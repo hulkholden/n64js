@@ -763,7 +763,7 @@ export class GBIMicrocode {
   executeSetTImg(cmd0, cmd1, dis) {
     const format = (cmd0 >>> 21) & 0x7;
     const size = (cmd0 >>> 19) & 0x3;
-    const width = ((cmd0 >>> 0) & 0xfff) + 1;
+    const width = ((cmd0 >>> 0) & 0x3ff) + 1;
     const address = this.state.rdpSegmentAddress(cmd1);
 
     this.setTextureImage(format, size, width, address, dis);
@@ -791,7 +791,7 @@ export class GBIMicrocode {
   executeSetCImg(cmd0, cmd1, dis) {
     const format = (cmd0 >>> 21) & 0x7;
     const size = (cmd0 >>> 19) & 0x3;
-    const width = ((cmd0 >>> 0) & 0xfff) + 1;
+    const width = ((cmd0 >>> 0) & 0x3ff) + 1;
     const address = this.state.rdpSegmentAddress(cmd1);
 
     if (dis) {

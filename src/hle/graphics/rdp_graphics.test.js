@@ -48,6 +48,18 @@ describe('raw RDP graphics', () => {
     expect(targets).toEqual([state.colorImage]);
   });
 
+  test('masks SetColorImage and SetTextureImage width to 10 bits', () => {
+    const { state, processor, command } = setup();
+    // Set reserved bits 11..10 alongside width - 1 = 319 (0x13f) and 3 (0x003).
+    command([0xff100d3f, 0x00010000]);
+    command([0xfd100c03, 0x00020000]);
+    expect(state.colorImage.width).toBe(320);
+    expect(state.textureImage.width).toBe(4);
+
+    processor.executeSetTImg(0xfd100c0f, 0x00020000);
+    expect(state.textureImage.width).toBe(16);
+  });
+
   test.each([0x24, 0x25])('decodes a four-word rectangle without reading GBI wrappers (%s)', opcode => {
     const { state, renderer, command } = setup();
     state.pc = 0x1234;
