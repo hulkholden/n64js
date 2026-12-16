@@ -124,6 +124,7 @@ export class RDPGraphics extends GBIMicrocode {
     const state = this.state;
     const mipLevel = (buffer.getU32(0) >>> MIP_LEVEL_SHIFT) & MIP_LEVEL_MASK;
     state.setTexture(1, 1, mipLevel, tri.tile);
+    state.noNearClipping = false;
     Object.assign(state.geometryMode, { texture: tri.texture ? 1 : 0, shade: 1, shadeSmooth: 1,
       cullFront: 0, cullBack: 0, lighting: 0, textureGen: 0, zbuffer: tri.zbuffer ? 1 : 0, fog: 0 });
     const perspective = tri.texture && (state.rdpOtherModeH & gbi.G_TP_MASK) !== 0;
