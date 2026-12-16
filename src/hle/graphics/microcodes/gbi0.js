@@ -3,6 +3,7 @@ import { Vector3 } from "../../../graphics/Vector3.js";
 import * as rdp from "../../../lle/rdp.js";
 import * as gbi1 from './gbi1_constants.js';
 import * as rdpdis from "../disassemble_rdp.js";
+import { RDPGraphics } from "../rdp_graphics.js";
 import { GBI1 } from "./gbi1.js";
 
 const G_GBI0_RESERVED = 0xb0;
@@ -20,7 +21,7 @@ export class GBI0 extends GBI1 {
 
     this.rdpCommandBuffer = new ArrayBuffer(0, { maxByteLength: 16 * 1024 });
     this.rdpCommandDV = new DataView(this.rdpCommandBuffer);
-    this.rdpTriangle = new rdp.Triangle();
+    this.rdpGraphics = null;
 
     this.gbi0Commands = new Map([
       [G_GBI0_RESERVED, this.executeUnknown.bind(this)],      // Defined as executeBranchZ for GBI1.
@@ -98,42 +99,51 @@ export class GBI0 extends GBI1 {
   }
 
   executeRDPCommandHalf22Final(cmd0, cmd1, dis) {
-    this.warnUnimplemented('executeRDPCommandHalf22Final')
     if (dis) {
       dis.text(`gsSPRDPCommandHalf2Final(${toString32(cmd1)});`);
     }
 
     this.pushRDPCommandU32(cmd1);
     const rdpBuf = new rdp.RDPBuffer(this.rdpCommandDV, 0, this.rdpCommandDV.byteLength);
-    this.rdpTriangle.load(rdpBuf);
-
-    // TODO: this hackily assumes GE is always rendering a screen space rectangle
-    // but ideally this should be generalised.
-    const tri = this.rdpTriangle;
-    const tileIdx = tri.tile;
-    const y0 = tri.yh;
-    const y1 = tri.ym;
-
-    const yhSpan = tri.interpolateX(tri.yh);
-    const ymSpan = tri.interpolateX(tri.ym);
-    const x0 = Math.min(yhSpan[0], ymSpan[0]);
-    const x1 = Math.max(yhSpan[1], ymSpan[1]);
-  
-    const vertices = this.renderer.calculateRectVertices(x0, y0 / 4, x1, y1 / 4);
-    const uvs = tri.calculateRectUVs();
-    const colours = [0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
-    this.renderer.lleRect(tileIdx, vertices, uvs, colours);
 
     if (dis) {
-      let t = `lleRect(${tileIdx}, [${vertices}], [${uvs}], [${colours}])`;
       const dasm = rdpdis.disassembleCommand(rdpBuf);
       if (dasm) {
-        t += dasm.disassembly;
+        dis.tip(dasm.disassembly);
       }
-      dis.tip(t);
     }
 
-    this.rdpCommandBuffer.resize(0);
+    if (!this.rdpGraphics || this.rdpGraphics.renderer !== this.renderer) {
+      this.rdpGraphics = new RDPGraphics(this.state, this.ramDV, this.renderer);
+    }
+
+    // Raw RDP commands bypass RSP state; preserve HLE geometry/texture state
+    // so subsequent GBI0 vertices and triangles are unaffected.
+    const state = this.state;
+    const savedGeometryMode = { ...state.geometryMode };
+    const savedTexture = { ...state.texture };
+    const savedNoNearClipping = state.noNearClipping;
+    try {
+      while (!rdpBuf.empty()) {
+        const cmd = rdpBuf.getU32(0);
+        const cmdType = (cmd >> 24) & 63;
+        const cmdLen = rdp.CommandLengths[cmdType] * 8;
+        if (rdpBuf.bytesRemaining() < cmdLen) {
+          break;
+        }
+        const startAddr = rdpBuf.curAddr;
+        if (cmdType !== rdp.Commands.Nop) {
+          this.rdpGraphics.execute(cmdType, rdpBuf);
+        }
+        rdpBuf.curAddr = startAddr;
+        rdpBuf.advance(cmdLen);
+      }
+    } finally {
+      Object.assign(state.geometryMode, savedGeometryMode);
+      Object.assign(state.texture, savedTexture);
+      state.noNearClipping = savedNoNearClipping;
+      this.rdpCommandBuffer.resize(0);
+    }
   }
 
   executeTri4(cmd0, cmd1, dis) {
