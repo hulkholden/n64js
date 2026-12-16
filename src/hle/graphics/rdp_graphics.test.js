@@ -60,6 +60,18 @@ describe('raw RDP graphics', () => {
     expect(state.textureImage.width).toBe(16);
   });
 
+  test('preserves both SetScissor interlace mode bits', () => {
+    const { state, command } = setup();
+    for (const mode of [
+      gbi.ScissorMode.G_SC_NON_INTERLACE,
+      gbi.ScissorMode.G_SC_EVEN_INTERLACE,
+      gbi.ScissorMode.G_SC_ODD_INTERLACE,
+    ]) {
+      command([0xed000000, (mode << 24) | ((320 * 4) << 12) | (240 * 4)]);
+      expect(state.scissor.mode).toBe(mode);
+    }
+  });
+
   test.each([0x24, 0x25])('decodes a four-word rectangle without reading GBI wrappers (%s)', opcode => {
     const { state, renderer, command } = setup();
     state.pc = 0x1234;

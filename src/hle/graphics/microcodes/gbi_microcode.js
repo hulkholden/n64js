@@ -613,7 +613,7 @@ export class GBIMicrocode {
     const y0 = ((cmd0 >>> 0) & 0xfff) / 4.0;
     const x1 = ((cmd1 >>> 12) & 0xfff) / 4.0;
     const y1 = ((cmd1 >>> 0) & 0xfff) / 4.0;
-    const mode = (cmd1 >>> 24) & 0x2;
+    const mode = (cmd1 >>> 24) & 0x3;
 
     if (dis) {
       dis.text(`gsDPSetScissor(${gbi.ScissorMode.nameOf(mode)}, ${x0}, ${y0}, ${x1}, ${y1});`);
