@@ -154,7 +154,8 @@ export class RDPGraphics extends GBIMicrocode {
         v.u = s * scale;
         v.v = t * scale;
       }
-      const z = tri.zbuffer ? sampleDepth(data, offsetX, offsetY) : 0;
+      // Hardware initializes Z to 0 (near plane, NDC -1) for non-Z triangles.
+      const z = tri.zbuffer ? sampleDepth(data, offsetX, offsetY) : -1;
       const vi = this.renderer.nativeTransform;
       v.pos.set((2 * x / vi.viWidth - 1) * w, (1 - 2 * y / vi.viHeight) * w, z * w, w);
       v.color = tri.shade ? sampleShadeColor(tri, offsetX, offsetY) : OPAQUE_WHITE;
