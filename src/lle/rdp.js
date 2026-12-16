@@ -96,7 +96,7 @@ export class Triangle {
     this.type = 0;
     this.tile = 0;
 
-    this.rightMajor = false;
+    this.leftMajor = false;
 
     this.shade = false;
     this.texture = false;
@@ -155,8 +155,8 @@ export class Triangle {
   loadEdge(buf) {
     this.tile = (buf.getU32(0) >> 16) & 7;
 
-    // Whether the triangle is left (0) or right (1) major.
-    this.rightMajor = (buf.getU32(0) & 0x80_0000) != 0;
+    // Whether the triangle is right (0) or left (1) major.
+    this.leftMajor = (buf.getU32(0) & 0x80_0000) != 0;
 
     // signed 14 bit.
     this.yl = signExtend14(buf.getU32(0) >> 0);
@@ -189,20 +189,21 @@ export class Triangle {
   }
 
   interpolateX(y) {
-    let yhBase = this.yh & ~(Y_SUBPIXELS - 1);
-    let ymBase = this.ym;
+    const yhBase = this.yh & ~(Y_SUBPIXELS - 1);
+    const dyh = (y - yhBase) / Y_SUBPIXELS;
 
-    let x1 = this.xh + (y - yhBase) * this.dxhdy;
+    const x1 = this.xh + dyh * this.dxhdy;
     let x0;
     if (y < this.ym) {
-      x0 = this.xm + (y - yhBase) * this.dxmdy;
+      x0 = this.xm + dyh * this.dxmdy;
     } else {
-      x0 = this.xl + (y - ymBase) * this.dxldy;
+      const dym = (y - this.ym) / Y_SUBPIXELS;
+      x0 = this.xl + dym * this.dxldy;
     }
 
-    const xleft = this.rightMajor ? x1 : x0;
-    const xright = this.rightMajor ? x0 : x1;
-    return [xleft >> X_FRAC_BITS, xright >> X_FRAC_BITS];
+    const xleft = this.leftMajor ? x1 : x0;
+    const xright = this.leftMajor ? x0 : x1;
+    return [Math.floor(xleft / X_SUBPIXELS), Math.floor(xright / X_SUBPIXELS)];
   }
 
   interpolate(x, y, base, dpde, dpdx) {
@@ -210,7 +211,7 @@ export class Triangle {
     const dy = (y - yhBase) / Y_SUBPIXELS;
 
     const xh = this.xh + (dy * this.dxhdy);
-    const xBase = xh >> X_FRAC_BITS;
+    const xBase = xh / X_SUBPIXELS;
     const dx = x - xBase;
 
     const out = new IVec4(base.displayPrecisionBits);
