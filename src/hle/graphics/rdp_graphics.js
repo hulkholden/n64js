@@ -30,7 +30,7 @@ const STW_W = 2;
 const COLOR_CHANNELS = 4;
 const COLOR_CHANNEL_BITS = 8;
 const COLOR_CHANNEL_MAX = (1 << COLOR_CHANNEL_BITS) - 1;
-const OPAQUE_WHITE = 0xffffffff;
+const UNSHADED_COLOR = 0;
 
 // Values are already sign-extended by the packet decoder. Preserve fractional
 // results from interpolation; bitwise shifts would truncate and wrap them.
@@ -158,7 +158,7 @@ export class RDPGraphics extends GBIMicrocode {
       const z = tri.zbuffer ? sampleDepth(data, offsetX, offsetY) : -1;
       const vi = this.renderer.nativeTransform;
       v.pos.set((2 * x / vi.viWidth - 1) * w, (1 - 2 * y / vi.viHeight) * w, z * w, w);
-      v.color = tri.shade ? sampleShadeColor(tri, offsetX, offsetY) : OPAQUE_WHITE;
+      v.color = tri.shade ? sampleShadeColor(tri, offsetX, offsetY) : UNSHADED_COLOR;
       return v;
     };
 

@@ -766,6 +766,28 @@ export class Renderer extends RendererBase {
           (fogColor & 0xff) / 255.0);
       }
     }
+    if (shader.uFillColorUniform !== null) {
+      const fillColor = this.state.fillColor >>> 0;
+      const is16 = this.state.colorImage.size === gbi.ImageSize.G_IM_SIZ_16b;
+      if (shader.fillColor !== fillColor || shader.fillColorIs16 !== is16) {
+        shader.fillColor = fillColor;
+        shader.fillColorIs16 = is16;
+        if (is16) {
+          const c = fillColor & 0xffff;
+          gl.uniform4f(shader.uFillColorUniform,
+            ((c >>> 11) & 0x1f) / 31.0,
+            ((c >>> 6) & 0x1f) / 31.0,
+            ((c >>> 1) & 0x1f) / 31.0,
+            (c & 0x1) / 1.0);
+        } else {
+          gl.uniform4f(shader.uFillColorUniform,
+            ((fillColor >>> 24) & 0xff) / 255.0,
+            ((fillColor >>> 16) & 0xff) / 255.0,
+            ((fillColor >>> 8) & 0xff) / 255.0,
+            (fillColor & 0xff) / 255.0);
+        }
+      }
+    }
   }
 
   getCurrentN64Shader(noNearClipping = false) {
