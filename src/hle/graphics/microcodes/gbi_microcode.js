@@ -879,11 +879,18 @@ export class GBIMicrocode {
   }
 
   executeFillRect(cmd0, cmd1, dis) {
-    // NB: fraction is ignored
-    const x0 = ((cmd1 >>> 12) & 0xfff) >>> 2;
-    const y0 = ((cmd1 >>> 0) & 0xfff) >>> 2;
-    let x1 = ((cmd0 >>> 12) & 0xfff) >>> 2;
-    let y1 = ((cmd0 >>> 0) & 0xfff) >>> 2;
+    const cycleType = this.state.getCycleType();
+    const fillOrCopy = cycleType === gbi.CycleType.G_CYC_FILL || cycleType === gbi.CycleType.G_CYC_COPY;
+    // FILL and COPY modes ignore fractional coordinates and include the lower-right pixel.
+    // 1CYCLE and 2CYCLE modes retain 10.2 fractional bounds and run the combiner/blender.
+    const rawX0 = (cmd1 >>> 12) & 0xfff;
+    const rawY0 = cmd1 & 0xfff;
+    const rawX1 = (cmd0 >>> 12) & 0xfff;
+    const rawY1 = cmd0 & 0xfff;
+    const x0 = fillOrCopy ? rawX0 >>> 2 : rawX0 / 4.0;
+    const y0 = fillOrCopy ? rawY0 >>> 2 : rawY0 / 4.0;
+    let x1 = fillOrCopy ? rawX1 >>> 2 : rawX1 / 4.0;
+    let y1 = fillOrCopy ? rawY1 >>> 2 : rawY1 / 4.0;
 
     if (dis) {
       dis.text(`gsDPFillRectangle(${x0}, ${y0}, ${x1}, ${y1});`);
@@ -897,19 +904,18 @@ export class GBIMicrocode {
       return;
     }
 
-    const cycleType = this.state.getCycleType();
-    let color = { r: 0, g: 0, b: 0, a: 0 };
+    if (!fillOrCopy) {
+      this.renderer.fillRect(x0, y0, x1, y1, null);
+      return;
+    }
+
+    x1 += 1;
+    y1 += 1;
+    const color = this.state.colorImage.size === gbi.ImageSize.G_IM_SIZ_16b
+      ? makeRGBAFromRGBA16(this.state.fillColor & 0xffff)
+      : makeRGBAFromRGBA32(this.state.fillColor);
 
     if (cycleType === gbi.CycleType.G_CYC_FILL) {
-      x1 += 1;
-      y1 += 1;
-
-      if (this.state.colorImage.size === gbi.ImageSize.G_IM_SIZ_16b) {
-        color = makeRGBAFromRGBA16(this.state.fillColor & 0xffff);
-      } else {
-        color = makeRGBAFromRGBA32(this.state.fillColor);
-      }
-
       // Clear whole screen in one?
       const w = x1 - x0;
       const h = y1 - y0;
@@ -917,9 +923,6 @@ export class GBIMicrocode {
         this.renderer.clearColor(color);
         return;
       }
-    } else if (cycleType === gbi.CycleType.G_CYC_COPY) {
-      x1 += 1;
-      y1 += 1;
     }
 
     this.renderer.fillRect(x0, y0, x1, y1, color);

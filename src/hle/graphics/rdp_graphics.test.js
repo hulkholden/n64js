@@ -59,6 +59,28 @@ describe('raw RDP graphics', () => {
     expect(draws).toEqual([[2, 0, 0, 8, 4, 1, 2, opcode === 0x24 ? 9 : 5, opcode === 0x24 ? 10 : 18, opcode === 0x25]]);
   });
 
+  test('dispatches FillRectangle with combiner null color and fractional bounds in 1CYCLE/2CYCLE', () => {
+    const { state, renderer, command } = setup();
+    state.colorImage = { format: 0, size: 3, width: 320, address: 0x1000 };
+    state.depthImage.address = 0x2000;
+    state.fillColor = 0xff8040ff;
+    const fills = [];
+    renderer.fillRect = (...args) => fills.push(args);
+
+    for (const cycle of [gbi.CycleType.G_CYC_1CYCLE, gbi.CycleType.G_CYC_2CYCLE]) {
+      state.rdpOtherModeH = cycle;
+      command([0xf6000000 | (42 << 12) | 22, (6 << 12) | 10]);
+    }
+    state.rdpOtherModeH = gbi.CycleType.G_CYC_COPY;
+    command([0xf6000000 | (42 << 12) | 22, (6 << 12) | 10]);
+
+    expect(fills).toEqual([
+      [1.5, 2.5, 10.5, 5.5, null],
+      [1.5, 2.5, 10.5, 5.5, null],
+      [1, 2, 11, 6, { r: 1, g: 128 / 255, b: 64 / 255, a: 1 }],
+    ]);
+  });
+
   test.each([false, true])('restores screen positions, shade, tile, depth and texture perspective=%s', perspective => {
     const { state, renderer, command } = setup();
     state.rdpOtherModeH = perspective ? gbi.G_TP_MASK : 0;
