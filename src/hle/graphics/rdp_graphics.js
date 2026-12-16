@@ -10,7 +10,7 @@ const IMAGE_FORMAT_SHIFT = 21;
 const IMAGE_FORMAT_MASK = 7;
 const IMAGE_SIZE_SHIFT = 19;
 const IMAGE_SIZE_MASK = 3;
-const IMAGE_WIDTH_MASK = 0xfff;
+const IMAGE_WIDTH_MASK = 0x3ff;
 const MIP_LEVEL_SHIFT = 19;
 const MIP_LEVEL_MASK = 7;
 
