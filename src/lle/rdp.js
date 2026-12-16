@@ -42,18 +42,25 @@ export class RDPBuffer {
     return this.dv.getBigUint64((this.curAddr + offset) & this.addrMask, false);
   }
 
+  isWrapped() {
+    return this.addrMask !== 0xffff_ffff && this.endAddr < this.curAddr;
+  }
+
   advance(offset) {
-    this.curAddr += offset;
+    this.curAddr = this.isWrapped()
+      ? (this.curAddr + offset) & this.addrMask
+      : this.curAddr + offset;
   }
 
   bytesRemaining() {
-    // FIXME: this needs to handle wrapping around DMEM.
+    if (this.isWrapped()) {
+      return (this.endAddr - this.curAddr) & this.addrMask;
+    }
     return this.endAddr - this.curAddr;
   }
 
   empty() {
-    // FIXME: this needs to handle wrapping around DMEM.
-    return this.curAddr >= this.endAddr;
+    return this.bytesRemaining() <= 0;
   }
 }
 
@@ -354,13 +361,14 @@ export class RDP {
         if (buf.bytesRemaining() < cmdLen) {
           break;
         }
-        const nextAddr = buf.curAddr + cmdLen;
+        const startAddr = buf.curAddr;
         if (processor && cmdType !== Commands.SyncFull && cmdType !== Commands.Nop) {
           processor.execute(cmdType, buf);
         } else {
           this.commandTable[cmdType](cmdType, buf);
         }
-        buf.curAddr = nextAddr;
+        buf.curAddr = startAddr;
+        buf.advance(cmdLen);
       }
     } finally {
       this.hardware.graphics.endRDP?.();

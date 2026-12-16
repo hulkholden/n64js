@@ -116,9 +116,10 @@ export function disassembleRange(buf) {
     const cmdLen = rdp.CommandLengths[cmdType] * 8;
 
     const d = disassembleCommand(buf);
-    if (d != null) {
-      disassembly.push(d);
+    if (d == null) {
+      break;
     }
+    disassembly.push(d);
 
     buf.advance(cmdLen);
   }
