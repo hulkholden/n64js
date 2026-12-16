@@ -167,6 +167,56 @@ describe('streamed RDP commands', () => {
     expect(packets).toEqual([[0x24, 0x01000000, 0x00200040, 0x04000800]]);
   });
 
+  test('executes wrapped XBUS commands when DPC_END wraps below DPC_CURRENT', async () => {
+    const { hardware } = await fixture();
+    const packets = [];
+    hardware.graphics.beginRDP = () => ({ execute: (type, buf) => {
+      packets.push([type, buf.getU32(4), buf.getU32(8), buf.getU32(12)]);
+    } });
+    const dp = hardware.dpcDevice;
+    dp.write32(base + status, 2); // XBUS
+    // 16-byte TextureRectangle split across the 4 KiB DMEM boundary, followed by SetFillColor at 0x008.
+    hardware.sp_mem.set32(0xff8, 0xe4000000);
+    hardware.sp_mem.set32(0xffc, 0x01000000);
+    hardware.sp_mem.set32(0x000, 0x00200040);
+    hardware.sp_mem.set32(0x004, 0x04000800);
+    hardware.sp_mem.set32(0x008, 0xf7000000);
+    hardware.sp_mem.set32(0x00c, 0x12345678);
+
+    dp.write32(base, 0xff8);
+    dp.write32(base + 4, 0x000); // Only 8 bytes available: wait for second half.
+    expect(dp.currentReg).toBe(0xff8);
+    expect(packets).toEqual([]);
+
+    dp.write32(base + 4, 0x010); // Wrapped end past both commands.
+    expect(dp.currentReg).toBe(0x010);
+    expect(packets).toEqual([
+      [0x24, 0x01000000, 0x00200040, 0x04000800],
+      [0x37, 0x12345678, 0, 0],
+    ]);
+  });
+
+  test('continues after an unmasked XBUS advance when a subsequent DPC_END wraps into DMEM', async () => {
+    const { hardware } = await fixture();
+    const packets = [];
+    hardware.graphics.beginRDP = () => ({ execute: (type, buf) => {
+      packets.push([type, buf.getU32(4)]);
+    } });
+    const dp = hardware.dpcDevice;
+    dp.write32(base + status, 2); // XBUS
+    hardware.sp_mem.set32(0xff8, 0xf7000000);
+    hardware.sp_mem.set32(0xffc, 0xaaaaaaaa);
+    hardware.sp_mem.set32(0x000, 0xf7000000);
+    hardware.sp_mem.set32(0x004, 0xbbbbbbbb);
+
+    dp.write32(base, 0xff8);
+    dp.write32(base + 4, 0x1000);
+    expect(dp.currentReg).toBe(0x1000);
+    dp.write32(base + 4, 0x008);
+    expect(dp.currentReg).toBe(0x008);
+    expect(packets).toEqual([[0x37, 0xaaaaaaaa], [0x37, 0xbbbbbbbb]]);
+  });
+
   test('keeps raw packets and FullSync pending until the DP is unfrozen', async () => {
     const { hardware } = await fixture();
     const events = [];
