@@ -202,6 +202,17 @@ describe('raw RDP graphics', () => {
     expect(colours.every(c => c === 0)).toBe(true);
   });
 
+  test('clears leaked noNearClipping from prior HLE state when drawing raw RDP triangles', () => {
+    const { state, renderer, command } = setup();
+    state.noNearClipping = true;
+    let observedNoNearClipping;
+    renderer.flushTris = () => {
+      observedNoNearClipping = state.noNearClipping;
+    };
+    command(trianglePacket());
+    expect(observedNoNearClipping).toBe(false);
+  });
+
   test('loads texture bytes into persistent TMEM and observes the selected tile at draw time', async () => {
     const { state, ram, renderer, command } = setup();
     const { hardware } = await createHeadlessEmulator({
