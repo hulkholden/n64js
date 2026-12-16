@@ -22,6 +22,7 @@ uniform vec4  uPrimColor;
 uniform float uPrimLodFrac;
 uniform vec4  uEnvColor;
 uniform vec4  uFogColor;
+uniform vec4  uFillColor;
 uniform float uAlphaThreshold;
 uniform highp vec4 uConvert;
 uniform vec2 uConvertK45;

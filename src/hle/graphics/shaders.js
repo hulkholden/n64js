@@ -325,6 +325,7 @@ class N64Shader {
     this.uPrimLodFracUniform     = gl.getUniformLocation(program, "uPrimLodFrac");
     this.uEnvColorUniform        = gl.getUniformLocation(program, "uEnvColor");
     this.uFogColorUniform        = gl.getUniformLocation(program, "uFogColor");
+    this.uFillColorUniform       = gl.getUniformLocation(program, "uFillColor");
     this.uConvertUniform         = gl.getUniformLocation(program, "uConvert");
     this.uConvertK45Uniform      = gl.getUniformLocation(program, "uConvertK45");
     this.uTextureConvertUniform  = gl.getUniformLocation(program, "uTextureConvert");
@@ -361,6 +362,8 @@ class N64Shader {
     this.primLodFrac = NaN;
     this.envColor = -1;
     this.fogColor = -1;
+    this.fillColor = -1;
+    this.fillColorIs16 = null;
   }
 }
 
@@ -449,7 +452,7 @@ export function getOrCreateN64Shader(gl, mux0, mux1, cycleType, alphaCompare, en
   // Generate the instructions for this mode.
   let body;
   if (cycleType === gbi.CycleType.G_CYC_FILL) {
-    body = '  col = shade;\n';
+    body = '  col = uFillColor;\n';
   } else if (cycleType === gbi.CycleType.G_CYC_COPY) {
     body = '  col = tex0;\n';
   } else if (cycleType === gbi.CycleType.G_CYC_1CYCLE) {

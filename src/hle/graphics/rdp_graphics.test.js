@@ -191,6 +191,17 @@ describe('raw RDP graphics', () => {
     expect(count).toBe(0);
   });
 
+  test('defaults non-shaded raw RDP triangles to zero RGBA', () => {
+    const { renderer, command } = setup();
+    let colours = [];
+    renderer.flushTris = tb => {
+      colours = [...tb.colours.slice(0, tb.numTris * 3)];
+    };
+    command(trianglePacket({ shade: false, texture: false }));
+    expect(colours.length).toBeGreaterThan(0);
+    expect(colours.every(c => c === 0)).toBe(true);
+  });
+
   test('loads texture bytes into persistent TMEM and observes the selected tile at draw time', async () => {
     const { state, ram, renderer, command } = setup();
     const { hardware } = await createHeadlessEmulator({

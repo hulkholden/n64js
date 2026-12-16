@@ -340,5 +340,18 @@ describe('Renderer state and uniform deduplication', () => {
     expect(gl.callsNamed('useProgram')).toEqual([]); // Reuses active N64 shader, not fillShaderProgram.
     expect(gl.callsNamed('depthRange')).toEqual([['depthRange', 0.5, 0.5]]);
     expect(gl.callsNamed('drawArrays')).toEqual([['drawArrays', gl.TRIANGLE_STRIP, 0, 4]]);
+
+    // Switching colorImage.size re-uploads uFillColor decoded for 16-bit vs 32-bit fillColor.
+    state.rdpOtherModeH = gbi.CycleType.G_CYC_FILL;
+    state.colorImage.size = gbi.ImageSize.G_IM_SIZ_32b;
+    state.fillColor = 0xff804020;
+    gl.clearCalls();
+    renderer.flushTris(makeTriangleBuffer());
+    expect(gl.callsNamed('uniform4f').some(c => c[1] === 'uFillColor' && c[2] === 1 && c[3] === 0x80 / 255 && c[4] === 0x40 / 255 && c[5] === 0x20 / 255)).toBe(true);
+    state.colorImage.size = gbi.ImageSize.G_IM_SIZ_16b;
+    state.fillColor = 0xf801f801; // 16-bit RGBA5551 red.
+    gl.clearCalls();
+    renderer.flushTris(makeTriangleBuffer());
+    expect(gl.callsNamed('uniform4f')).toEqual([['uniform4f', 'uFillColor', 1, 0, 0, 1]]);
   });
 });

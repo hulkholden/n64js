@@ -254,6 +254,8 @@ export function runFogTests(gl) {
     check('constant blend factor is independent of combiner alpha', solid([127, 127, 0, 255]));
   }
   state.primColor = 0x0000ff80;
+  state.colorImage.size = gbi.ImageSize.G_IM_SIZ_32b;
+  state.fillColor = 0x0000ff29;
   for (const cycle of [gbi.CycleType.G_CYC_COPY, gbi.CycleType.G_CYC_FILL]) {
     state.rdpOtherModeH = gbi.CycleType.G_CYC_1CYCLE;
     setMode(0x3110);

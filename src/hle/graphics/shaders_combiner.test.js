@@ -123,6 +123,10 @@ describe('combiner descriptions', () => {
     expect(constantFogShader).not.toBe(sentinel);
     expect(constantFogShader.shaderSource).toContain('col.rgb = uFogColor.rgb;');
 
+    // G_CYC_FILL outputs uFillColor rather than vertex shade.
+    const fillShader = getOrCreateN64Shader(gl, 0, 0, gbi.CycleType.G_CYC_FILL, 0, false);
+    expect(fillShader.shaderSource).toContain('col = uFillColor;');
+
     // newFrame() and reset() clear the cached shader reference on Renderer.
     renderer.currentShader.shader = sentinel;
     renderer.newFrame();
