@@ -234,4 +234,45 @@ describe('streamed RDP commands', () => {
     dp.write32(base + status, 4);
     expect(events).toEqual([0x37, 'sync']);
   });
+
+  test('does not clobber a frozen range when a second START/END pair is queued before unfreeze', async () => {
+    const { hardware } = await fixture();
+    const events = [];
+    hardware.graphics.beginRDP = () => ({ execute: (type, buf) => events.push([type, buf.getU32(4)]) });
+    const dp = hardware.dpcDevice;
+    hardware.ram.set32(0x100, 0xf7000000);
+    hardware.ram.set32(0x104, 0x11111111);
+    hardware.ram.set32(0x200, 0xf7000000);
+    hardware.ram.set32(0x204, 0x22222222);
+
+    dp.write32(base + status, 8); // SET_FREEZE
+    dp.write32(base, 0x100);
+    dp.write32(base + 4, 0x108);
+    dp.write32(base, 0x200);
+    dp.write32(base + 4, 0x208);
+    expect([dp.currentReg, events]).toEqual([0x100, []]);
+
+    dp.write32(base + status, 4); // CLR_FREEZE
+    expect(dp.currentReg).toBe(0x208);
+    expect(events).toEqual([[0x37, 0x11111111], [0x37, 0x22222222]]);
+  });
+
+  test('does not set PIPE_BUSY or START_GCLK when DPC_END equals DPC_CURRENT', async () => {
+    const { hardware } = await fixture();
+    const dp = hardware.dpcDevice;
+    hardware.ram.set32(0x100, 0xe9000000); // SyncFull
+    dp.write32(base, 0x100);
+    dp.write32(base + 4, 0x108);
+    expect(dp.statusReg & 0x28).toBe(0); // PIPE_BUSY | START_GCLK cleared by SyncFull.
+
+    // Empty write (DPC_END === DPC_CURRENT) must not leave busy bits stuck high.
+    dp.write32(base + 4, 0x108);
+    expect(dp.statusReg & 0x28).toBe(0);
+
+    // Empty START/END pair (START === END) must not leave busy bits stuck high either.
+    dp.write32(base, 0x200);
+    dp.write32(base + 4, 0x200);
+    expect(dp.currentReg).toBe(0x200);
+    expect(dp.statusReg & 0x28).toBe(0);
+  });
 });

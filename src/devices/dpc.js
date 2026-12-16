@@ -13,10 +13,12 @@ export class DPCDevice extends Device {
   constructor(hardware, rangeStart, rangeEnd) {
     super("DPC", hardware, hardware.dpc_mem, rangeStart, rangeEnd);
     this.pendingHLEFullSyncs = 0;
+    this.pendingEndReg = null;
   }
 
   reset() {
     this.pendingHLEFullSyncs = 0;
+    this.pendingEndReg = null;
   }
 
   // Raw register values.
@@ -36,8 +38,11 @@ export class DPCDevice extends Device {
 
   // Values derived from the registers.
   get xbusDmemDMA() { return (this.statusReg & dpc.DPC_STATUS_XBUS_DMEM_DMA) != 0; }
+  get frozen() { return (this.statusReg & dpc.DPC_STATUS_FREEZE) !== 0; }
   get startValid() { return (this.statusReg & dpc.DPC_STATUS_START_VALID) != 0; }
   set startValid(val) { this.setStatusBits(dpc.DPC_STATUS_START_VALID, val); }
+  get endValid() { return (this.statusReg & dpc.DPC_STATUS_END_VALID) != 0; }
+  set endValid(val) { this.setStatusBits(dpc.DPC_STATUS_END_VALID, val); }
 
   write32(address, value) {
     this.writeReg32(this.calcWriteEA(address), value);
@@ -61,13 +66,28 @@ export class DPCDevice extends Device {
       case dpc.DPC_END_REG:
         if (!this.quiet) { logger.log(`DPC end set to: ${toString32(value)}`); }
 
+        if (this.frozen) {
+          if (this.endValid && this.startValid) {
+            // Preserve the first frozen buffer; queue the second START/END pair
+            // to latch once the first buffer drains on unfreeze.
+            this.pendingEndReg = value & addressWritableBits;
+          } else {
+            if (this.startValid) {
+              this.currentReg = this.startReg;
+              this.startValid = false;
+            }
+            this.endReg = value;
+            this.endValid = this.currentReg !== this.endReg;
+          }
+          break;
+        }
+
         if (this.startValid) {
           this.currentReg = this.startReg;
+          this.startValid = false;
         }
         this.endReg = value;
-
-        this.startValid = false;
-        this.setStatusBits(dpc.DPC_STATUS_CBUF_READY | dpc.DPC_STATUS_PIPE_BUSY | dpc.DPC_STATUS_START_GCLK, true);
+        this.endValid = false;
         this.processBuffer();
         break;
       case dpc.DPC_STATUS_REG:
@@ -126,27 +146,43 @@ export class DPCDevice extends Device {
   }
 
   processBuffer() {
-    if ((this.statusReg & dpc.DPC_STATUS_FREEZE) || this.currentReg === this.endReg) { return; }
-    let rdpBuf
-    if (this.xbusDmemDMA) {
-      const dv = this.hardware.sp_mem.subRegion(0x0000, 0x1000).dataView;
-      rdpBuf = new RDPBuffer(dv, this.currentReg, this.endReg, 0xfff);
-    } else {
-      const dv = this.hardware.cachedMemDevice.mem.dataView;
-      rdpBuf = new RDPBuffer(dv, this.currentReg, this.endReg);
-    }
+    while (!this.frozen && this.currentReg !== this.endReg) {
+      this.endValid = false;
+      this.setStatusBits(dpc.DPC_STATUS_CBUF_READY | dpc.DPC_STATUS_PIPE_BUSY | dpc.DPC_STATUS_START_GCLK, true);
+      let rdpBuf;
+      if (this.xbusDmemDMA) {
+        const dv = this.hardware.sp_mem.subRegion(0x0000, 0x1000).dataView;
+        rdpBuf = new RDPBuffer(dv, this.currentReg, this.endReg, 0xfff);
+      } else {
+        const dv = this.hardware.cachedMemDevice.mem.dataView;
+        rdpBuf = new RDPBuffer(dv, this.currentReg, this.endReg);
+      }
 
-    if (graphicsOptions.dumpRDP) {
-      console.log(`Processing RDP buffer: start ${toString32(this.startReg)}, current ${toString32(this.currentReg)}, end ${toString32(this.endReg)}, xbus ${this.xbusDmemDMA}`);
-      const dasm = disassembleRange(rdpBuf);
-      dasm.forEach(d => {
-        console.log(`${toHex(d.address, 24)}: ${d.disassembly}`);
-      });
-      graphicsOptions.dumpRDP = false;
-    }
+      if (graphicsOptions.dumpRDP) {
+        console.log(`Processing RDP buffer: start ${toString32(this.startReg)}, current ${toString32(this.currentReg)}, end ${toString32(this.endReg)}, xbus ${this.xbusDmemDMA}`);
+        const dasm = disassembleRange(rdpBuf);
+        dasm.forEach(d => {
+          console.log(`${toHex(d.address, 24)}: ${d.disassembly}`);
+        });
+        graphicsOptions.dumpRDP = false;
+      }
 
-    this.hardware.rdp.run(rdpBuf);
-    this.currentReg = rdpBuf.curAddr;
+      this.hardware.rdp.run(rdpBuf);
+      const prevAddr = this.currentReg;
+      this.currentReg = rdpBuf.curAddr;
+      if (this.currentReg === prevAddr) {
+        // Incomplete command at end of buffer; wait for more words.
+        break;
+      }
+      if (this.currentReg === this.endReg && this.pendingEndReg !== null) {
+        if (this.startValid) {
+          this.currentReg = this.startReg;
+          this.startValid = false;
+        }
+        this.endReg = this.pendingEndReg;
+        this.pendingEndReg = null;
+      }
+    }
   }
 
   syncFullHLE() {
