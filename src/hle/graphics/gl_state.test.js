@@ -330,5 +330,15 @@ describe('Renderer state and uniform deduplication', () => {
     gl.clearCalls();
     renderer.flushTris(makeTriangleBuffer());
     expect(gl.callsNamed('enable')).toEqual([['enable', gl.SCISSOR_TEST]]);
+
+    // Combiner fillRect (color = null) uses the N64 shader and honors G_ZS_PRIM depth state.
+    state.rdpOtherModeH = gbi.CycleType.G_CYC_1CYCLE;
+    state.rdpOtherModeL = gbi.DepthSource.G_ZS_PRIM | gbi.RenderMode.Z_CMP | gbi.RenderMode.Z_UPD;
+    state.primDepth = 0x4000;
+    gl.clearCalls();
+    renderer.fillRect(1.5, 2.5, 10.5, 5.5, null);
+    expect(gl.callsNamed('useProgram')).toEqual([]); // Reuses active N64 shader, not fillShaderProgram.
+    expect(gl.callsNamed('depthRange')).toEqual([['depthRange', 0.5, 0.5]]);
+    expect(gl.callsNamed('drawArrays')).toEqual([['drawArrays', gl.TRIANGLE_STRIP, 0, 4]]);
   });
 });

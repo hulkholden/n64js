@@ -393,6 +393,28 @@ export class Renderer extends RendererBase {
     const gl = this.gl;
     const glState = getGLState(this);
 
+    if (!color) {
+      if (x1 <= x0 || y1 <= y0) {
+        return;
+      }
+      const vertices = this.calculateRectVertices(x0, y0, x1, y1);
+      const uvs = [0, 0, 0, 0, 0, 0, 0, 0];
+      const colours = [0, 0, 0, 0];
+      this.setProgramState(new Float32Array(vertices), new Uint32Array(colours), new Float32Array(uvs),
+        false /* textureEnabled */, false /* texGenEnabled */, 0, 4);
+      glState.setCullFaceEnabled(false);
+      const depthSourcePrim = (this.state.rdpOtherModeL & gbi.DepthSource.G_ZS_PRIM) !== 0;
+      if (depthSourcePrim) {
+        this.initDepth();
+      } else {
+        glState.setDepthTestEnabled(false);
+        glState.setDepthMask(false);
+      }
+      this.markFramebufferDirty(vertices);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
     this.applyScissor();
     this.setGLBlendMode();
 
