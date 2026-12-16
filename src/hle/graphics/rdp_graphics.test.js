@@ -150,6 +150,47 @@ describe('raw RDP graphics', () => {
     }
   });
 
+  test('clamps out-of-range YM split bounds to [YH, YL]', () => {
+    const { renderer, command } = setup();
+    const screenY = tb => {
+      const viHeight = renderer.nativeTransform.viHeight;
+      const ys = [];
+      for (let i = 0; i < tb.numTris * 12; i += 4) {
+        ys.push((1 - tb.positions[i + 1] / tb.positions[i + 3]) * viHeight / 2);
+      }
+      return ys;
+    };
+
+    let ys = [];
+    renderer.flushTris = tb => { ys = screenY(tb); };
+
+    // YM > YL: upper trapezoid must stop at YL = 8, not extend to YM = 20.
+    const pastBottom = trianglePacket();
+    pastBottom[0] = (pastBottom[0] & ~0x3fff) | (8 * 4); // YL = 8
+    pastBottom[1] = ((20 * 4) << 16) | (2 * 4); // YM = 20, YH = 2
+    pastBottom[6] = 8 << 16; // XM
+    command(pastBottom);
+    expect(Math.min(...ys)).toBeCloseTo(2);
+    expect(Math.max(...ys)).toBeCloseTo(8);
+
+    // YM < YH: lower trapezoid must start at YH = 4, not extend up to YM = 1.
+    const aboveTop = trianglePacket();
+    aboveTop[0] = (aboveTop[0] & ~0x3fff) | (10 * 4); // YL = 10
+    aboveTop[1] = ((1 * 4) << 16) | (4 * 4); // YM = 1, YH = 4
+    command(aboveTop);
+    expect(Math.min(...ys)).toBeCloseTo(4);
+    expect(Math.max(...ys)).toBeCloseTo(10);
+
+    // YL < YH: inverted vertical span must emit zero triangles.
+    let count = -1;
+    renderer.flushTris = tb => { count = tb.numTris; };
+    const inverted = trianglePacket();
+    inverted[0] = (inverted[0] & ~0x3fff) | (2 * 4); // YL = 2
+    inverted[1] = ((4 * 4) << 16) | (8 * 4); // YM = 4, YH = 8
+    command(inverted);
+    expect(count).toBe(0);
+  });
+
   test('loads texture bytes into persistent TMEM and observes the selected tile at draw time', async () => {
     const { state, ram, renderer, command } = setup();
     const { hardware } = await createHeadlessEmulator({
