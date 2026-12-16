@@ -162,9 +162,11 @@ export class RDPGraphics extends GBIMicrocode {
       return v;
     };
 
+    // Hardware only rasterizes scanlines within [yh, yl], switching from xm to
+    // xl at ym. Clamp the split so an out-of-range ym cannot extend past [yh, yl].
     for (const [top, bottom, baseX, slope, baseY] of [
-      [yh, ym, tri.xm, tri.dxmdy, yBase],
-      [ym, yl, tri.xl, tri.dxldy, ym],
+      [yh, Math.min(ym, yl), tri.xm, tri.dxmdy, yBase],
+      [Math.max(ym, yh), yl, tri.xl, tri.dxldy, ym],
     ]) {
       if (bottom <= top) {
         continue;
