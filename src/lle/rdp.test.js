@@ -23,7 +23,7 @@ describe('Texture', () => {
     test('initialize members', () => {
       expect(triangle.type).toEqual(14);
       expect(triangle.tile).toEqual(0);
-      expect(triangle.rightMajor).toEqual(false);
+      expect(triangle.leftMajor).toEqual(false);
       expect(triangle.shade).toEqual(true);
       expect(triangle.texture).toEqual(true);
       expect(triangle.zbuffer).toEqual(false);
@@ -43,25 +43,26 @@ describe('Texture', () => {
     test('interpolateX', () => {
       expect(triangle.interpolateX(triangle.yh)).toEqual([0, 319]);
       expect(triangle.interpolateX(triangle.ym)).toEqual([0, 319]);
-      expect(triangle.interpolateX(triangle.yl)).toEqual([1014, 319]);
+      expect(triangle.interpolateX(triangle.yl)).toEqual([253, 319]);
     });
     test('calculateRectUVs', () => {
       const uvs = triangle.calculateRectUVs();
       expect(uvs).toHaveLength(8);
-      expect(uvs[0]).toBeCloseTo(19.0532);
-      expect(uvs[1]).toBeCloseTo(69.648);
-      expect(uvs[2]).toBeCloseTo(13.1002);
-      expect(uvs[3]).toBeCloseTo(44.9598);
-      expect(uvs[4]).toBeCloseTo(-10.4642);
-      expect(uvs[5]).toBeCloseTo(18.4035);
-      expect(uvs[6]).toBeCloseTo(-16.4172);
-      expect(uvs[7]).toBeCloseTo(-6.2846);
+      expect(uvs[0]).toBeCloseTo(19.0672);
+      expect(uvs[1]).toBeCloseTo(69.7061);
+      expect(uvs[2]).toBeCloseTo(13.1142);
+      expect(uvs[3]).toBeCloseTo(45.0179);
+      expect(uvs[4]).toBeCloseTo(-10.4503);
+      expect(uvs[5]).toBeCloseTo(18.4616);
+      expect(uvs[6]).toBeCloseTo(-16.4033);
+      expect(uvs[7]).toBeCloseTo(-6.2266);
     });
-    test('interpolate preserves displayPrecisionBits', () => {
-      const shade = triangle.interpolateShade(0, triangle.yh);
-      const tex = triangle.interpolateTexture(0, triangle.yh);
+    test('interpolate preserves fractional major-edge X and displayPrecisionBits', () => {
+      const shade = triangle.interpolateShade(319.75, triangle.yh);
+      const tex = triangle.interpolateTexture(319.75, triangle.yh);
       expect(shade.displayPrecisionBits).toBe(triangle.rgba.displayPrecisionBits);
       expect(tex.displayPrecisionBits).toBe(triangle.stw.displayPrecisionBits);
+      expect(tex.elems).toEqual(triangle.stw.elems);
     });
   });
 
@@ -81,7 +82,7 @@ describe('Texture', () => {
     test('initialize members', () => {
       expect(triangle.type).toEqual(14);
       expect(triangle.tile).toEqual(0);
-      expect(triangle.rightMajor).toEqual(true);
+      expect(triangle.leftMajor).toEqual(true);
       expect(triangle.shade).toEqual(true);
       expect(triangle.texture).toEqual(true);
       expect(triangle.zbuffer).toEqual(false);
@@ -101,7 +102,7 @@ describe('Texture', () => {
     test('interpolateX', () => {
       expect(triangle.interpolateX(triangle.yh)).toEqual([0, 319]);
       expect(triangle.interpolateX(triangle.ym)).toEqual([0, 319]);
-      expect(triangle.interpolateX(triangle.yl)).toEqual([1278, 319]);
+      expect(triangle.interpolateX(triangle.yl)).toEqual([319, 319]);
     });
     test('calculateRectUVs', () => {
       const uvs = triangle.calculateRectUVs();
@@ -133,7 +134,7 @@ describe('Texture', () => {
     test('initialize members', () => {
       expect(triangle.type).toEqual(14);
       expect(triangle.tile).toEqual(0);
-      expect(triangle.rightMajor).toEqual(true);
+      expect(triangle.leftMajor).toEqual(true);
       expect(triangle.shade).toEqual(true);
       expect(triangle.texture).toEqual(true);
       expect(triangle.zbuffer).toEqual(false);
@@ -152,6 +153,7 @@ describe('Texture', () => {
     });
     test('interpolateX', () => {
       expect(triangle.interpolateX(triangle.yh)).toEqual([0, 0]);
+      expect(triangle.interpolateX(triangle.ym - 1)).toEqual([0, 319]);
       expect(triangle.interpolateX(triangle.ym)).toEqual([0, 319]);
       expect(triangle.interpolateX(triangle.yl)).toEqual([0, 319]);
     });
