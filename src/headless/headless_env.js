@@ -1,6 +1,6 @@
 // Core modules currently publish a small API through window.n64js. In a
 // headless runtime globalThis provides the equivalent shared namespace.
-globalThis.window = globalThis;
+globalThis.window ??= globalThis;
 globalThis.n64js ??= {};
 
 let modulesPromise;
@@ -54,6 +54,7 @@ export async function createHeadlessEmulator(loadedROM, {
   // producing pixels. The default skips lists and approximates one DP interrupt
   // per task, which can give incorrect guest scheduler behavior.
   executeGraphics = false,
+  RendererClass = null,
   onHalt = () => {},
   onWarning = () => {},
   onCheckFailure = () => {},
@@ -79,7 +80,7 @@ export async function createHeadlessEmulator(loadedROM, {
   let fatalError = null;
   const hardware = new Hardware(loadedROM.rominfo, { headless: true, enableCompatibilityHacks, onVerticalBlank, onGraphicsTask, onAudioTask, onMicrocodeLoad, onTextureUse, onGraphicsMode, rtcNow });
   if (executeGraphics) {
-    hardware.graphics = new HeadlessGraphics(hardware);
+    hardware.graphics = new HeadlessGraphics(hardware, RendererClass);
   }
   const inputs = Array.from({ length: 4 }, () => new ControllerInputs());
   const joybus = new Joybus(hardware, inputs);

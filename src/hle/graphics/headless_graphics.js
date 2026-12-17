@@ -7,14 +7,15 @@ import { RSPState } from './rsp_state.js';
 // Executes HLE graphics tasks without a framebuffer or browser debugger.
 // Each hardware instance owns its state; RDP state can persist between tasks.
 export class HeadlessGraphics {
-  constructor(hardware) {
+  constructor(hardware, RendererClass = null) {
     this.hardware = hardware;
+    this.RendererClass = RendererClass ?? NullRenderer;
     this.reset();
   }
 
   reset() {
     this.state = new RSPState();
-    this.renderer = new NullRenderer(this.state);
+    this.renderer = new this.RendererClass(this.state);
     this.state.reset(this.hardware.ram.dataView, 0);
     this.rdp = new RDPGraphics(this.state, this.hardware.ram.dataView, this.renderer);
     this.rdp.hleHalt = message => { throw new Error(message); };
