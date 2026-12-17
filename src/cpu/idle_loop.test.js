@@ -141,6 +141,7 @@ describe('idle_loop static analysis and safety predicates', () => {
       skipAfterIterations: 1,
       skipAfterOps: 4,
       dynamicLoadChecks: [],
+      inlineLoadChecks: [],
     });
 
     // Rotated SM64-style poll: SLT at, t7, a0; BNEL at, r0, -2; LW t7, 0(v0)
@@ -154,6 +155,7 @@ describe('idle_loop static analysis and safety predicates', () => {
       skipAfterIterations: 3,
       skipAfterOps: 9,
       dynamicLoadChecks: [{ baseReg: 2, offset: 0 }],
+      inlineLoadChecks: [],
     });
 
     // Static unsafe MMIO poll (VI_V_CURRENT_LINE_REG): rejected at compile time.
@@ -205,13 +207,20 @@ describe('idle_loop static analysis and safety predicates', () => {
       0,
     ]))).toBeNull();
 
-    // Base register written both before (dynamically) and overwritten by the load itself.
+    // Base register written both before (dynamically) and overwritten by the load itself:
+    // validated inline immediately before the load step.
     expect(analyzeIdempotentSelfLoop(stepsFromWords([
       special(decode.SPECIAL_ADDU, 16, 17, 2),
       iop(decode.OP_LW, 2, 2, 0),
       iop(decode.OP_BEQ, 2, 0, -3),
       0,
-    ]))).toBeNull();
+    ]))).toEqual({
+      kind: 'idempotent',
+      skipAfterIterations: 1,
+      skipAfterOps: 4,
+      dynamicLoadChecks: [],
+      inlineLoadChecks: [{ stepIdx: 1, baseReg: 2, offset: 0 }],
+    });
   });
 });
 
@@ -966,6 +975,409 @@ describe('Review regression tests', () => {
         expect(cpu.getControlU32(regs.controlBadVAddr) >>> 0).toBe(c.delayPC);
         expect((cpu.getControlU32(regs.controlCause) >>> 2) & 0x1f).toBe(regs.causeExcCodeTLBL);
         setPerformanceProfiling(false);
+      }
+    }
+  });
+});
+
+describe('Tier 3a self-clobbering dynamic loads and in-memory RDRAM counters', () => {
+  test('analyzeIdempotentSelfLoop classifies self-clobbering loads, 32/64-bit RDRAM counters, and rejects unsafe variants', () => {
+    // Worms Armageddon: LW v0 <- [v1+0x8760]; ADDU v0, v0, a0; LBU v0 <- [v0+0]; BNE v0, r0, -4; NOP
+    const worms = analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LW, 3, 2, 0x8760),
+      special(decode.SPECIAL_ADDU, 2, 4, 2),
+      iop(decode.OP_LBU, 2, 2, 0),
+      iop(decode.OP_BNE, 2, 0, -4),
+      0,
+    ]));
+    expect(worms).toEqual({
+      kind: 'idempotent',
+      skipAfterIterations: 1,
+      skipAfterOps: 5,
+      dynamicLoadChecks: [{ baseReg: 3, offset: -30880 }],
+      inlineLoadChecks: [{ stepIdx: 2, baseReg: 2, offset: 0 }],
+    });
+
+    // Saikyou Habu Shougi (normal order): poll [s5] & [s0], increment 32-bit *[s4].
+    const shogiNormal = analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LW, 21, 14, 0),     // LW t6 <- [s5+0]
+      iop(decode.OP_LW, 16, 15, 0),     // LW t7 <- [s0+0]
+      special(decode.SPECIAL_AND, 14, 15, 24),
+      iop(decode.OP_BEQL, 24, 0, 1),
+      iop(decode.OP_LW, 20, 14, 0),     // LW t6 <- [s4+0]
+      iop(decode.OP_ADDIU, 14, 15, 1),  // ADDIU t7 = t6 + 1
+      iop(decode.OP_BEQ, 0, 0, -7),
+      iop(decode.OP_SW, 20, 15, 0),     // SW t7 -> [s4+0]
+    ]));
+    expect(shogiNormal).toEqual({
+      kind: 'memCounter',
+      skipAfterIterations: 1,
+      skipAfterOps: 8,
+      dynamicLoadChecks: [],
+      inlineLoadChecks: [],
+      memCounter: {
+        is64Bit: false,
+        isStatic: false,
+        staticAddr: 0,
+        baseReg: 20,
+        offset: 0,
+        delta: 1,
+        carriedStoreReg: 0,
+        aliasChecks: [
+          { isStatic: false, staticAddr: 0, baseReg: 21, offset: 0, size: 4 },
+          { isStatic: false, staticAddr: 0, baseReg: 16, offset: 0, size: 4 },
+        ],
+      },
+    });
+
+    // Saikyou Habu Shougi (rotated order): SW before LW/ADDIU.
+    const shogiRotated = analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_BEQ, 0, 0, -7),
+      iop(decode.OP_SW, 20, 15, 0),     // SW t7 -> [s4+0]
+      iop(decode.OP_LW, 21, 14, 0),     // LW t6 <- [s5+0]
+      iop(decode.OP_LW, 16, 15, 0),     // LW t7 <- [s0+0]
+      special(decode.SPECIAL_AND, 14, 15, 24),
+      iop(decode.OP_BEQL, 24, 0, 1),
+      iop(decode.OP_LW, 20, 14, 0),     // LW t6 <- [s4+0]
+      iop(decode.OP_ADDIU, 14, 15, 1),  // ADDIU t7 = t6 + 1
+    ]));
+    expect(shogiRotated?.kind).toBe('memCounter');
+    expect(shogiRotated?.memCounter?.carriedStoreReg).toBe(15);
+
+    // F1 Pole Position 64: 64-bit big-endian RDRAM counter at 0x800b0150..0x800b0157.
+    const f1 = analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LUI, 0, 15, 0x800b),
+      iop(decode.OP_LW, 15, 15, 0x0154),
+      iop(decode.OP_LUI, 0, 14, 0x800b),
+      iop(decode.OP_LW, 14, 14, 0x0150),
+      iop(decode.OP_ADDIU, 15, 25, 1),
+      iop(decode.OP_SLTIU, 25, 1, 1),
+      special(decode.SPECIAL_ADDU, 14, 1, 24),
+      iop(decode.OP_LUI, 0, 1, 0x800b),
+      iop(decode.OP_SW, 1, 24, 0x0150),
+      iop(decode.OP_BEQ, 0, 0, -10),
+      iop(decode.OP_SW, 1, 25, 0x0154),
+    ]));
+    expect(f1).toEqual({
+      kind: 'memCounter',
+      skipAfterIterations: 1,
+      skipAfterOps: 11,
+      dynamicLoadChecks: [],
+      inlineLoadChecks: [],
+      memCounter: {
+        is64Bit: true,
+        isStatic: true,
+        staticAddr: 0x800b0150,
+        baseReg: 1,
+        offset: 0x0150,
+        delta: 1,
+        carriedStoreReg: 0,
+        aliasChecks: [],
+      },
+    });
+
+    // Reject: counter value feeds a branch condition.
+    expect(analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LW, 20, 14, 0),
+      iop(decode.OP_ADDIU, 14, 15, 1),
+      iop(decode.OP_SW, 20, 15, 0),
+      iop(decode.OP_BNE, 15, 17, -4),
+      0,
+    ]))).toBeNull();
+
+    // Reject: non-adjacent 64-bit stores (+0 and +8).
+    expect(analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LW, 20, 15, 8),
+      iop(decode.OP_LW, 20, 14, 0),
+      iop(decode.OP_ADDIU, 15, 25, 1),
+      iop(decode.OP_SLTIU, 25, 1, 1),
+      special(decode.SPECIAL_ADDU, 14, 1, 24),
+      iop(decode.OP_SW, 20, 24, 0),
+      iop(decode.OP_BEQ, 0, 0, -7),
+      iop(decode.OP_SW, 20, 25, 8),
+    ]))).toBeNull();
+
+    // Reject: static counter in MMIO space (not RDRAM).
+    expect(analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LUI, 0, 8, 0xa404),
+      iop(decode.OP_LW, 8, 9, 0x0010),
+      iop(decode.OP_ADDIU, 9, 10, 1),
+      iop(decode.OP_SW, 8, 10, 0x0010),
+      iop(decode.OP_BEQ, 0, 0, -5),
+      0,
+    ]))).toBeNull();
+
+    // Reject: static polling load aliases static 32-bit counter.
+    expect(analyzeIdempotentSelfLoop(stepsFromWords([
+      iop(decode.OP_LUI, 0, 8, 0x8001),
+      iop(decode.OP_LBU, 8, 11, 0x0002),
+      iop(decode.OP_BEQ, 11, 0, -3),
+      iop(decode.OP_LW, 8, 9, 0x0000),
+      iop(decode.OP_ADDIU, 9, 10, 1),
+      iop(decode.OP_SW, 8, 10, 0x0000),
+    ]))).toBeNull();
+  });
+
+  test('self-clobbering dynamic base load (Worms Armageddon) skips RDRAM polls and rejects VI_V_CURRENT_LINE inline', async () => {
+    // LW v0 <- [v1+0]; ADDU v0, v0, a0; LBU v0 <- [v0+0]; BNE v0, r0, -4; NOP
+    const words = [
+      iop(decode.OP_LW, 3, 2, 0),
+      special(decode.SPECIAL_ADDU, 2, 4, 2),
+      iop(decode.OP_LBU, 2, 2, 0),
+      iop(decode.OP_BNE, 2, 0, -4),
+      0,
+      iop(decode.OP_ADDIU, 0, 8, 77),
+      JR_RA,
+      0,
+    ];
+
+    // 1. Safe RDRAM target: skips cleanly and matches interpreter bit-for-bit.
+    for (const deadline of [5, 11, 200]) {
+      const states = [];
+      for (const compiled of [false, true]) {
+        const { e, cpu, h, entry } = await createLoopFixture(words);
+        const init = () => {
+          cpu.pc = entry;
+          cpu.delayPC = null;
+          cpu.controlCountValue = 0;
+          cpu.gprU32.fill(0);
+          cpu.setRegS32Extend(3, 0x80003000);
+          cpu.setRegS32Extend(4, 0x10);
+          cpu.setRegS32Extend(31, entry + 20);
+          h.ram.set32(0x3000, 0x80003000); // ptr -> 0x80003000 + 0x10 = 0x80003010
+          h.ram.set32(0x3010, 0x01000000); // byte 0 = 1 (busy)
+        };
+        init();
+        if (compiled) {
+          const frag = compileFragmentAt(cpu, entry, 5);
+          expect(frag.getCode()).toContain('idleAddrsSafe');
+          expect(frag.getCode()).toContain('skipIdempotentLoop');
+        }
+        init();
+        cpu.addEvent('ClearFlag', deadline, () => {
+          h.ram.set32(0x3010, 0);
+        });
+        setPerformanceProfiling(true);
+        cpu.run(deadline + 30);
+        expect(e.fatalError()).toBeNull();
+        expect(cpu.getRegS32Lo(8)).toBe(77);
+        if (compiled && deadline === 200) {
+          expect(performanceProfile.counters.speedHackSkippedCycles).toBeGreaterThan(150);
+        }
+        states.push(captureState(cpu, h));
+        setPerformanceProfiling(false);
+      }
+      expect(states[1]).toEqual(states[0]);
+    }
+
+    // 2. Computed pointer points to VI_V_CURRENT_LINE_REG (0xa4400010): inline check prevents skipping.
+    const viWords = [
+      iop(decode.OP_LW, 3, 2, 0),
+      special(decode.SPECIAL_ADDU, 2, 4, 2),
+      iop(decode.OP_LW, 2, 2, 0),
+      iop(decode.OP_BEQ, 2, 0, -4),
+      0,
+      iop(decode.OP_ADDIU, 0, 8, 88),
+      JR_RA,
+      0,
+    ];
+    const viStates = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(viWords);
+      h.viRegDevice.countPerScanline = 12;
+      h.viRegDevice.countPerVbl = 1200;
+      h.viRegDevice.mem.set32(0x18, 99);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+        cpu.setRegS32Extend(3, 0x80003000);
+        cpu.setRegS32Extend(4, 0x10);
+        cpu.setRegS32Extend(31, entry + 20);
+        h.ram.set32(0x3000, 0xa4400000); // ptr + 0x10 = 0xa4400010 (VI_V_CURRENT_LINE_REG)
+      };
+      init();
+      if (compiled) {
+        cpu.addEvent('VI Interrupt', 1200, () => {});
+        const frag = compileFragmentAt(cpu, entry, 5);
+        expect(frag.getCode()).toContain('idleAddrsSafe');
+        cpu.removeEvent('VI Interrupt');
+      }
+      init();
+      cpu.addEvent('VI Interrupt', 1190, () => {});
+      setPerformanceProfiling(true);
+      cpu.run(60);
+      expect(e.fatalError()).toBeNull();
+      expect(cpu.getRegS32Lo(8)).toBe(88);
+      expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+      viStates.push(captureState(cpu, h));
+      setPerformanceProfiling(false);
+    }
+    expect(viStates[1]).toEqual(viStates[0]);
+  });
+
+  test('32-bit RDRAM counter polling loop (Saikyou Habu Shougi) skips bit-for-bit in normal and rotated order, and respects aliasing', async () => {
+    const words = [
+      iop(decode.OP_LW, 21, 14, 0),     // 0: LW t6 <- [s5+0]
+      iop(decode.OP_LW, 16, 15, 0),     // 1: LW t7 <- [s0+0]
+      special(decode.SPECIAL_AND, 14, 15, 24), // 2: AND t8 = t6 & t7
+      iop(decode.OP_BEQL, 24, 0, 2),    // 3: BEQL t8 == r0 -> step 6 (skipping exit stub at step 5)
+      iop(decode.OP_LW, 20, 14, 0),     // 4: delay: LW t6 <- [s4+0]
+      iop(decode.OP_BEQ, 0, 0, 3),      // 5: fallthrough exit -> step 9
+      iop(decode.OP_ADDIU, 14, 15, 1),  // 6: ADDIU t7 = t6 + 1
+      iop(decode.OP_BEQ, 0, 0, -8),     // 7: B -> step 0
+      iop(decode.OP_SW, 20, 15, 0),     // 8: delay: SW t7 -> [s4+0]
+      iop(decode.OP_ADDIU, 0, 8, 66),   // 9: ADDIU t0 = 66
+      JR_RA,                            // 10
+      0,                                // 11
+    ];
+
+    // Test both normal entry (step 0) and rotated entry (step 7), across wraparound and deadlines.
+    for (const rotated of [false, true]) {
+      for (const [initCounter, deadline] of [
+        [0x7ffffffd, 8],
+        [0x7ffffffd, 16],
+        [0xfffffffe, 240],
+        [0x00000005, 243],
+      ]) {
+        const states = [];
+        for (const compiled of [false, true]) {
+          const { e, cpu, h, entry } = await createLoopFixture(words);
+          const startPC = rotated ? entry + 28 : entry;
+          const init = () => {
+            cpu.pc = startPC;
+            cpu.delayPC = null;
+            cpu.controlCountValue = 0;
+            cpu.gprU32.fill(0);
+            cpu.setRegS32Extend(21, 0x80003000); // s5 = flag
+            cpu.setRegS32Extend(16, 0x80003004); // s0 = mask
+            cpu.setRegS32Extend(20, 0x80003008); // s4 = counter
+            cpu.setRegS32Extend(15, (initCounter + 1) | 0); // t7 for rotated entry
+            cpu.setRegS32Extend(31, entry + 36);
+            h.ram.set32(0x3000, 0);
+            h.ram.set32(0x3004, 1);
+            h.ram.set32(0x3008, initCounter >>> 0);
+          };
+          init();
+          if (compiled) {
+            const frag = compileFragmentAt(cpu, startPC, 8);
+            expect(frag.getCode()).toContain('skipMemCounterLoop');
+          }
+          init();
+          cpu.addEvent('Wakeup', deadline, () => {
+            h.ram.set32(0x3000, 1);
+          });
+          setPerformanceProfiling(true);
+          cpu.run(deadline + 40);
+          expect(e.fatalError()).toBeNull();
+          expect(cpu.getRegS32Lo(8)).toBe(66);
+          if (compiled && deadline >= 240) {
+            expect(performanceProfile.counters.speedHackSkippedCycles).toBeGreaterThan(180);
+          }
+          states.push(captureState(cpu, h));
+          setPerformanceProfiling(false);
+        }
+        expect(states[1]).toEqual(states[0]);
+      }
+    }
+
+    // Aliasing test: s4 === s5 (counter aliases polled flag!). Must NOT skip and must exit as soon as bit 0 flips.
+    const aliasStates = [];
+    for (const compiled of [false, true]) {
+      const { e, cpu, h, entry } = await createLoopFixture(words);
+      const init = () => {
+        cpu.pc = entry;
+        cpu.delayPC = null;
+        cpu.controlCountValue = 0;
+        cpu.gprU32.fill(0);
+        cpu.setRegS32Extend(21, 0x80003008); // s5 === s4!
+        cpu.setRegS32Extend(16, 0x80003004); // s0 = mask (0x10)
+        cpu.setRegS32Extend(20, 0x80003008); // s4 = counter
+        cpu.setRegS32Extend(31, entry + 36);
+        h.ram.set32(0x3004, 0x10);
+        h.ram.set32(0x3008, 0x0c); // 4 increments -> 0x10 -> exits!
+      };
+      init();
+      if (compiled) {
+        const frag = compileFragmentAt(cpu, entry, 8);
+        expect(frag.getCode()).toContain('isIdlePollSafeAndDisjoint');
+      }
+      init();
+      cpu.addEvent('Later', 500, () => {});
+      setPerformanceProfiling(true);
+      cpu.run(100);
+      expect(e.fatalError()).toBeNull();
+      expect(cpu.getRegS32Lo(8)).toBe(66);
+      expect(h.ram.getU32(0x3008)).toBe(0x10);
+      expect(performanceProfile.counters.speedHackSkippedCycles).toBe(0);
+      aliasStates.push(captureState(cpu, h));
+      setPerformanceProfiling(false);
+    }
+    expect(aliasStates[1]).toEqual(aliasStates[0]);
+  });
+
+  test('64-bit big-endian RDRAM counter loops (F1 Pole Position 64 / SLTIU & SLTU) skip bit-for-bit across 32-bit and 64-bit wraparound', async () => {
+    const sltiuWords = [
+      iop(decode.OP_LUI, 0, 15, 0x8000),       // LUI t7, 0x8000
+      iop(decode.OP_LW, 15, 15, 0x3004),       // LW t7 <- [0x80003004] (lo)
+      iop(decode.OP_LUI, 0, 14, 0x8000),       // LUI t6, 0x8000
+      iop(decode.OP_LW, 14, 14, 0x3000),       // LW t6 <- [0x80003000] (hi)
+      iop(decode.OP_ADDIU, 15, 25, 1),         // ADDIU t9 = t7 + 1
+      iop(decode.OP_SLTIU, 25, 1, 1),          // SLTIU at = (t9 < 1)
+      special(decode.SPECIAL_ADDU, 14, 1, 24), // ADDU t8 = t6 + at
+      iop(decode.OP_LUI, 0, 1, 0x8000),        // LUI at, 0x8000
+      iop(decode.OP_SW, 1, 24, 0x3000),        // SW t8 -> [0x80003000]
+      iop(decode.OP_BEQ, 0, 0, -10),           // B -> entry
+      iop(decode.OP_SW, 1, 25, 0x3004),        // SW t9 -> [0x80003004]
+    ];
+    const sltuWords = [
+      iop(decode.OP_LUI, 0, 15, 0x8000),
+      iop(decode.OP_LW, 15, 15, 0x3004),
+      iop(decode.OP_LUI, 0, 14, 0x8000),
+      iop(decode.OP_LW, 14, 14, 0x3000),
+      iop(decode.OP_ADDIU, 15, 25, 7),
+      special(decode.SPECIAL_SLTU, 25, 15, 1), // SLTU at = (t9 < t7)
+      special(decode.SPECIAL_ADDU, 14, 1, 24),
+      iop(decode.OP_LUI, 0, 1, 0x8000),
+      iop(decode.OP_SW, 1, 24, 0x3000),
+      iop(decode.OP_BEQ, 0, 0, -10),
+      iop(decode.OP_SW, 1, 25, 0x3004),
+    ];
+
+    for (const words of [sltiuWords, sltuWords]) {
+      for (const [initHi, initLo, runCycles] of [
+        [0x00000005, 0xfffffffe, 22],   // short (<= 2 * loopOps)
+        [0x00000005, 0xfffffffe, 330],  // crosses 32-bit carry boundary
+        [0xffffffff, 0xfffffffc, 335],  // crosses 64-bit wraparound + non-multiple deadline
+      ]) {
+        const states = [];
+        for (const compiled of [false, true]) {
+          const { e, cpu, h, entry } = await createLoopFixture(words);
+          const init = () => {
+            cpu.pc = entry;
+            cpu.delayPC = null;
+            cpu.controlCountValue = 0;
+            cpu.gprU32.fill(0);
+            h.ram.set32(0x3000, initHi >>> 0);
+            h.ram.set32(0x3004, initLo >>> 0);
+          };
+          init();
+          if (compiled) {
+            const frag = compileFragmentAt(cpu, entry, 11);
+            expect(frag.getCode()).toContain('skipMemCounterLoop');
+          }
+          init();
+          setPerformanceProfiling(true);
+          cpu.run(runCycles);
+          expect(e.fatalError()).toBeNull();
+          if (compiled && runCycles >= 300) {
+            expect(performanceProfile.counters.speedHackSkippedCycles).toBeGreaterThan(250);
+          }
+          states.push(captureState(cpu, h));
+          setPerformanceProfiling(false);
+        }
+        expect(states[1]).toEqual(states[0]);
       }
     }
   });
